@@ -177,6 +177,17 @@ interface RestartCommandOptions {
   remoteToken?: string;
 }
 
+interface FollowupCommandOptions {
+  prompt?: string;
+  slug?: string;
+  model?: ModelName;
+  // tri-state: `true` (forced wait), `false` (forced detach), `undefined` (auto)
+  wait?: boolean;
+  writeOutput?: string;
+  remoteHost?: string;
+  remoteToken?: string;
+}
+
 const VERSION = getCliVersion();
 const CLI_ENTRYPOINT = fileURLToPath(import.meta.url);
 const LEGACY_FLAG_ALIASES = new Map<string, string>([
@@ -719,6 +730,22 @@ program
   .action(async (sessionId: string, _options: RestartCommandOptions, cmd: Command) => {
     const restartOptions = cmd.opts<RestartCommandOptions>();
     await restartSession(sessionId, restartOptions);
+  });
+
+program
+  .command('followup <id> [prompt]')
+  .description('Send a follow-up prompt to the same ChatGPT thread used by a stored browser session.')
+  .option('-p, --prompt <text>', 'Follow-up prompt text (if omitted, use positional [prompt]).')
+  .option('-s, --slug <words>', 'Custom slug for the follow-up session (3-5 words).')
+  .option('-m, --model <model>', 'Override model for this follow-up run.', normalizeModelOption)
+  .addOption(new Option('--wait').default(undefined))
+  .addOption(new Option('--no-wait').default(undefined).hideHelp())
+  .option('--write-output <path>', 'Write only the final assistant message to this file.')
+  .option('--remote-host <host:port>', 'Delegate browser runs to a remote `oracle serve` instance.')
+  .option('--remote-token <token>', 'Access token for the remote `oracle serve` instance.')
+  .action(async (sessionId: string, promptArg: string | undefined, _options: FollowupCommandOptions, cmd: Command) => {
+    const followupOptions = cmd.opts<FollowupCommandOptions>();
+    await followupSession(sessionId, promptArg, followupOptions);
   });
 
 function buildRunOptions(options: ResolvedCliOptions, overrides: Partial<RunOracleOptions> = {}): RunOracleOptions {
@@ -1558,6 +1585,339 @@ async function restartSession(sessionId: string, options: RestartCommandOptions)
       sessionMeta,
       liveRunOptions,
       sessionMode,
+      browserConfig,
+      false,
+      notifications,
+      userConfig,
+      true,
+      browserDeps,
+      cwd,
+    );
+    return;
+  }
+  if (detached) {
+    console.log(chalk.blue(`Reattach via: oracle session ${sessionMeta.id}`));
+    await attachSession(sessionMeta.id, { suppressMetadata: true });
+  }
+}
+
+function buildThreadUrlFromBase(baseUrl: string | null | undefined, conversationId: string): string | null {
+  if (!baseUrl || !conversationId) {
+    return null;
+  }
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.hostname !== 'chatgpt.com') {
+      return null;
+    }
+    const pathname = parsed.pathname.replace(/\/+$/u, '');
+    if (/\/c\/[0-9a-fA-F-]+$/u.test(pathname)) {
+      return `${parsed.origin}${pathname.replace(/\/c\/[0-9a-fA-F-]+$/u, `/c/${conversationId}`)}`;
+    }
+    if (pathname.endsWith('/project')) {
+      return `${parsed.origin}${pathname.slice(0, -'/project'.length)}/c/${conversationId}`;
+    }
+    if (/^\/g\/[^/]+$/u.test(pathname)) {
+      return `${parsed.origin}${pathname}/c/${conversationId}`;
+    }
+    return `${parsed.origin}/c/${conversationId}`;
+  } catch {
+    return null;
+  }
+}
+
+function extractProjectToken(url: string | null | undefined): string {
+  if (typeof url !== 'string') {
+    return '';
+  }
+  const match = url.match(/\/g\/([^/]+)/u);
+  return match?.[1] ?? '';
+}
+
+function normalizeProjectToken(token: string): string {
+  if (typeof token !== 'string') {
+    return '';
+  }
+  const trimmed = token.trim();
+  const stable = trimmed.match(/^(g-p-[a-f0-9]{32})/iu);
+  return stable?.[1] ?? trimmed;
+}
+
+async function resolveFollowupThreadUrl(metadata: SessionMetadata): Promise<string | null> {
+  const runtime = metadata.browser?.runtime;
+  const browserConfig = metadata.browser?.config ?? metadata.options?.browserConfig;
+  const isThreadUrl = (url: unknown): url is string => typeof url === 'string' && /\/c\/[0-9a-fA-F-]+/u.test(url);
+  const explicitTabUrl = runtime?.tabUrl;
+  if (isThreadUrl(explicitTabUrl)) {
+    return explicitTabUrl;
+  }
+  const configuredThreadUrlCandidates = [
+    browserConfig?.url,
+    browserConfig?.chatgptUrl,
+    metadata.options?.browserConfig?.url,
+    metadata.options?.browserConfig?.chatgptUrl,
+  ];
+  for (const candidate of configuredThreadUrlCandidates) {
+    if (isThreadUrl(candidate)) {
+      return candidate;
+    }
+  }
+  const conversationId = typeof runtime?.conversationId === 'string' ? runtime.conversationId.trim() : '';
+  const candidates = [runtime?.tabUrl, browserConfig?.url, browserConfig?.chatgptUrl, metadata.options?.browserConfig?.url];
+  if (conversationId) {
+    for (const candidate of candidates) {
+      const built = buildThreadUrlFromBase(candidate, conversationId);
+      if (built) {
+        return built;
+      }
+    }
+  }
+  if (runtime?.chromePort) {
+    try {
+      const CDPModule = await import('chrome-remote-interface');
+      const CDP = CDPModule.default;
+      const host = runtime.chromeHost ?? '127.0.0.1';
+      const targets = (await CDP.List({ host, port: runtime.chromePort })) as Array<{ targetId?: string; url?: string }>;
+      const chatTargets = targets.filter(
+        (target): target is { targetId?: string; url: string } =>
+          typeof target?.url === 'string' && target.url.startsWith('https://chatgpt.com/'),
+      );
+      if (runtime.chromeTargetId) {
+        const byId = chatTargets.find(
+          (target) => target.targetId === runtime.chromeTargetId && isThreadUrl(target.url),
+        );
+        if (byId) {
+          return byId.url;
+        }
+      }
+      const projectToken = extractProjectToken(browserConfig?.url) || extractProjectToken(runtime?.tabUrl);
+      if (projectToken) {
+        const normalizedProject = normalizeProjectToken(projectToken);
+        const byProject = chatTargets.find((target) => {
+          if (!isThreadUrl(target.url)) {
+            return false;
+          }
+          const targetToken = extractProjectToken(target.url);
+          if (!targetToken) {
+            return false;
+          }
+          return normalizeProjectToken(targetToken) === normalizedProject;
+        });
+        if (byProject) {
+          return byProject.url;
+        }
+      }
+      if (chatTargets.length === 1 && isThreadUrl(chatTargets[0]?.url)) {
+        return chatTargets[0].url;
+      }
+    } catch {
+      // ignore CDP lookup failures; fall back to conversationId-derived URL
+    }
+  }
+  return conversationId ? `https://chatgpt.com/c/${conversationId}` : null;
+}
+
+function readCliOptionValue(argv: string[], ...flags: string[]): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    for (const flag of flags) {
+      if (token === flag) {
+        const next = argv[i + 1];
+        return typeof next === 'string' ? next : undefined;
+      }
+      if (token.startsWith(`${flag}=`)) {
+        return token.slice(flag.length + 1);
+      }
+    }
+  }
+  return undefined;
+}
+
+async function followupSession(
+  sessionId: string,
+  promptArg: string | undefined,
+  options: FollowupCommandOptions,
+): Promise<void> {
+  const cliArgs = process.argv.slice(2);
+  if (!options.slug) {
+    options.slug = readCliOptionValue(cliArgs, '--slug', '-s');
+  }
+  if (!options.writeOutput) {
+    options.writeOutput = readCliOptionValue(cliArgs, '--write-output');
+  }
+  if (!options.model) {
+    const modelArg = readCliOptionValue(cliArgs, '--model', '-m');
+    if (modelArg) {
+      options.model = normalizeModelOption(modelArg);
+    }
+  }
+  if (!options.prompt) {
+    options.prompt = readCliOptionValue(cliArgs, '--prompt', '-p');
+  }
+  if (options.wait === undefined) {
+    if (cliArgs.includes('--no-wait')) {
+      options.wait = false;
+    } else if (cliArgs.includes('--wait')) {
+      options.wait = true;
+    }
+  }
+
+  const metadata = await sessionStore.readSession(sessionId);
+  if (!metadata) {
+    console.error(chalk.red(`No session found with ID ${sessionId}`));
+    process.exitCode = 1;
+    return;
+  }
+
+  const prompt = String(options.prompt ?? promptArg ?? '').trim();
+  if (!prompt) {
+    console.error(chalk.red('Follow-up prompt is required. Provide it as positional [prompt] or --prompt.'));
+    process.exitCode = 1;
+    return;
+  }
+
+  const sessionMode = getSessionMode(metadata);
+  if (sessionMode !== 'browser') {
+    console.error(
+      chalk.red(
+        `Session ${sessionId} is not a browser session; follow-up requires a browser session with ChatGPT thread context.`,
+      ),
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const threadUrl = await resolveFollowupThreadUrl(metadata);
+  if (!threadUrl || !/\/c\/[0-9a-fA-F-]+/u.test(threadUrl)) {
+    console.error(chalk.red(`Session ${sessionId} does not have a recoverable thread URL.`));
+    console.error(chalk.yellow('Tip: run `oracle session <id> --render` to refresh runtime hints, then retry.'));
+    process.exitCode = 1;
+    return;
+  }
+
+  const runOptions = buildRunOptionsFromMetadata(metadata);
+  runOptions.prompt = prompt;
+  runOptions.file = [];
+  runOptions.search = undefined;
+  runOptions.slug = options.slug ?? undefined;
+  runOptions.model = options.model ?? runOptions.model;
+  runOptions.effectiveModelId = resolveEffectiveModelIdForRun(runOptions.model, runOptions.effectiveModelId);
+  const cwd = metadata.cwd ?? process.cwd();
+  if (options.writeOutput) {
+    runOptions.writeOutputPath = resolveOutputPath(options.writeOutput, cwd);
+  }
+
+  const storedOptions = metadata.options ?? {};
+  const browserConfig: BrowserSessionConfig = {
+    ...(getBrowserConfigFromMetadata(metadata) ?? {}),
+    url: threadUrl,
+    chatgptUrl: threadUrl,
+  };
+  const userConfig = (await loadUserConfig()).config;
+  let waitPreference = resolveRestartWaitPreference({
+    waitFlag: options.wait,
+    storedPreference: storedOptions.waitPreference,
+    model: runOptions.model,
+    engine: 'browser',
+  });
+  const remoteConfig = resolveRemoteServiceConfig({
+    cliHost: options.remoteHost,
+    cliToken: options.remoteToken,
+    userConfig,
+    env: process.env,
+  });
+  const remoteHost = remoteConfig.host;
+  const remoteToken = remoteConfig.token;
+  if (remoteHost) {
+    console.log(chalk.dim(`Remote browser host detected: ${remoteHost}`));
+  }
+  if (remoteHost && waitPreference === false) {
+    console.log(chalk.dim('Remote browser runs require --wait; ignoring --no-wait.'));
+    waitPreference = true;
+  }
+
+  let browserDeps: BrowserSessionRunnerDeps | undefined;
+  if (remoteHost) {
+    browserDeps = {
+      executeBrowser: createRemoteBrowserExecutor({ host: remoteHost, token: remoteToken }),
+    };
+    console.log(chalk.dim(`Routing browser automation to remote host ${remoteHost}`));
+  } else if (browserConfig && runOptions.model.startsWith('gemini')) {
+    browserDeps = {
+      executeBrowser: createGeminiWebExecutor({
+        youtube: storedOptions.youtube,
+        generateImage: storedOptions.generateImage,
+        editImage: storedOptions.editImage,
+        outputPath: storedOptions.outputPath,
+        aspectRatio: storedOptions.aspectRatio,
+        showThoughts: storedOptions.geminiShowThoughts,
+      }),
+    };
+    console.log(chalk.dim('Using Gemini web client for browser automation'));
+    if (browserConfig.modelStrategy && browserConfig.modelStrategy !== 'select') {
+      console.log(chalk.dim('Browser model strategy is ignored for Gemini web runs.'));
+    }
+  }
+  const remoteExecutionActive = Boolean(browserDeps);
+
+  await sessionStore.ensureStorage();
+  const notifications = deriveNotificationSettingsFromMetadata(metadata, process.env, userConfig.notify);
+  const sessionMeta = await sessionStore.createSession(
+    {
+      ...runOptions,
+      mode: 'browser',
+      browserConfig,
+      waitPreference,
+      youtube: storedOptions.youtube,
+      generateImage: storedOptions.generateImage,
+      editImage: storedOptions.editImage,
+      outputPath: storedOptions.outputPath,
+      aspectRatio: storedOptions.aspectRatio,
+      geminiShowThoughts: storedOptions.geminiShowThoughts,
+    },
+    cwd,
+    notifications,
+  );
+
+  const liveRunOptions: RunOracleOptions = {
+    ...runOptions,
+    sessionId: sessionMeta.id,
+    effectiveModelId: resolveEffectiveModelIdForRun(runOptions.model, runOptions.effectiveModelId),
+  };
+
+  const disableDetachEnv = process.env.ORACLE_NO_DETACH === '1';
+  const detachAllowed = remoteExecutionActive
+    ? false
+    : shouldDetachSession({
+        engine: 'browser',
+        model: runOptions.model,
+        waitPreference,
+        disableDetachEnv,
+      });
+  const detached = !detachAllowed
+    ? false
+    : await launchDetachedSession(sessionMeta.id).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.log(chalk.yellow(`Unable to detach session runner (${message}). Running inline...`));
+        return false;
+      });
+
+  if (!waitPreference) {
+    if (!detached) {
+      console.log(chalk.red('Unable to start in background; use --wait to run inline.'));
+      process.exitCode = 1;
+      return;
+    }
+    console.log(chalk.blue(`Session running in background. Reattach via: oracle session ${sessionMeta.id}`));
+    console.log(chalk.dim('Pro runs can take up to 60 minutes (usually 10-15). Add --wait to stay attached.'));
+    return;
+  }
+
+  if (detached === false) {
+    await runInteractiveSession(
+      sessionMeta,
+      liveRunOptions,
+      'browser',
       browserConfig,
       false,
       notifications,
