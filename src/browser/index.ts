@@ -372,6 +372,10 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       }
       return false;
     };
+    const waitForPostSubmitConversationUrl = async (): Promise<boolean> => {
+      // ChatGPT can take a few seconds to switch from /project to /c/<thread-id> after send.
+      return await updateConversationHint('post-submit-brief', 8_000);
+    };
     const scheduleConversationHint = (label: string, timeoutMs?: number): void => {
       if (conversationHintInFlight) {
         return;
@@ -522,8 +526,13 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           logger('Verified attachments present on sent user message');
         }
       }
-      // Reattach needs a /c/ URL; ChatGPT can update it late, so poll in the background.
-      scheduleConversationHint('post-submit', config.timeoutMs ?? 120_000);
+      // Block briefly so sessions usually persist an explicit /c/ URL immediately after send.
+      const gotConversationUrl = await waitForPostSubmitConversationUrl();
+      if (!gotConversationUrl) {
+        logger('[browser] conversation URL not ready yet after prompt commit; continuing with background hint polling.');
+        // Reattach needs a /c/ URL; keep polling in the background for late URL hydration.
+        scheduleConversationHint('post-submit', config.timeoutMs ?? 120_000);
+      }
       return { baselineTurns, baselineAssistantText };
     };
 
@@ -1207,6 +1216,21 @@ async function runRemoteBrowserMode(
     } catch {
       // ignore
     }
+    const waitForPostSubmitConversationUrl = async (): Promise<boolean> => {
+      // Remote sessions can also lag before exposing /c/<thread-id> after send.
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline) {
+        const conversationUrl = await readConversationUrl(Runtime);
+        if (conversationUrl && isConversationUrl(conversationUrl)) {
+          lastUrl = conversationUrl;
+          logger(`[browser] conversation url (post-submit-brief) = ${lastUrl}`);
+          await emitRuntimeHint();
+          return true;
+        }
+        await delay(250);
+      }
+      return false;
+    };
 
     const modelStrategy = config.modelStrategy ?? DEFAULT_MODEL_STRATEGY;
     if (config.desiredModel && modelStrategy !== 'ignore') {
@@ -1280,6 +1304,10 @@ async function runRemoteBrowserMode(
         if (baselineTurns === null || committedTurns > baselineTurns) {
           baselineTurns = Math.max(0, committedTurns - 1);
         }
+      }
+      const gotConversationUrl = await waitForPostSubmitConversationUrl();
+      if (!gotConversationUrl) {
+        logger('[browser] conversation URL not ready yet after prompt commit.');
       }
       return { baselineTurns, baselineAssistantText };
     };
