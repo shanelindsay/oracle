@@ -113,4 +113,52 @@ describe('followup command integration', () => {
       await rm(oracleHome, { recursive: true, force: true });
     }
   }, INTEGRATION_TIMEOUT);
+
+  test('creates a follow-up session when thread URL is recoverable', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-success-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const source = await sessionStore.createSession(
+        {
+          prompt: 'Seed browser session',
+          model: 'gpt-5.2-pro',
+          mode: 'browser',
+          browserConfig: {
+            url: 'https://chatgpt.com/g/g-p-abc/c/69911260-768c-8397-8163-a32cff69f7f2',
+          },
+        },
+        process.cwd(),
+      );
+
+      const followupPrompt = 'Apply patchable edits only.';
+      const stderr = await runCliExpectFailure(
+        [
+          'followup',
+          source.id,
+          '--prompt',
+          followupPrompt,
+          '--slug',
+          'follow-up-edit-pass',
+          '--no-wait',
+        ],
+        oracleHome,
+      );
+      expect(stderr).not.toMatch(/Follow-up prompt is required/i);
+      expect(stderr).not.toMatch(/is not a browser session/i);
+      expect(stderr).not.toMatch(/recoverable thread URL/i);
+
+      const sessions = await sessionStore.listSessions();
+      const created = sessions.find((entry) => entry.id === 'follow-up-edit-pass');
+      expect(created).toBeDefined();
+      expect(created?.options.prompt).toBe(followupPrompt);
+      expect(created?.mode).toBe('browser');
+      expect(created?.browser?.config?.url).toBe(
+        'https://chatgpt.com/g/g-p-abc/c/69911260-768c-8397-8163-a32cff69f7f2',
+      );
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
 });
