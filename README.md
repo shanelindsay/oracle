@@ -43,6 +43,7 @@ npx -y @steipete/oracle --engine browser --model gemini-3-pro --prompt "a cute r
 npx -y @steipete/oracle status --hours 72
 npx -y @steipete/oracle session <id> --render
 npx -y @steipete/oracle restart <id>
+npx -y @steipete/oracle followup <id> "Apply these edits as patchable replacements only."
 
 # TUI (interactive, only for humans)
 npx -y @steipete/oracle tui
@@ -98,7 +99,7 @@ npx -y @steipete/oracle oracle-mcp
 - GPT‑5 Pro API runs detach by default; reattach via `oracle session <id>` / `oracle status` or block with `--wait`.
 - Azure endpoints supported via `--azure-endpoint/--azure-deployment/--azure-api-version` or `AZURE_OPENAI_*` envs.
 - File safety: globs/excludes, size guards, `--files-report`.
-- Sessions you can replay (`oracle status`, `oracle session <id> --render`).
+- Sessions you can replay and continue (`oracle status`, `oracle session <id> --render`, `oracle restart <id>`, `oracle followup <id> "..."`).
 - Session logs and bundles live in `~/.oracle/sessions` (override with `ORACLE_HOME_DIR`).
 
 ## Browser auto-reattach (long Pro runs)

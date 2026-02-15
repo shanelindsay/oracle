@@ -4,6 +4,15 @@
 
 ## 0.8.7 — Unreleased
 
+### Added
+- Sessions: add `oracle followup <id> [prompt]` to continue in the same ChatGPT thread for stored browser sessions.
+
+### Fixed
+- CLI: ensure root prompt checks bypass session subcommands (`status`, `session`, `restart`, `followup`, `serve`, `bridge`, `tui`) so `followup` works without a top-level `--prompt`.
+
+### Tests
+- CLI: add follow-up URL resolution helper coverage and integration checks for `followup` validation paths (missing prompt, non-browser session, unrecoverable thread URL).
+
 ## 0.8.6 — 2026-02-09
 
 ### Added

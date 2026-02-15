@@ -12,6 +12,16 @@ describe('shouldRequirePrompt', () => {
     expect(requires).toBe(false);
   });
 
+  test('allows followup subcommand without root prompt', () => {
+    const requires = shouldRequirePrompt(['followup', 'abc123'], {});
+    expect(requires).toBe(false);
+  });
+
+  test('allows restart subcommand without root prompt', () => {
+    const requires = shouldRequirePrompt(['restart', 'abc123'], {});
+    expect(requires).toBe(false);
+  });
+
   test('requires prompt for default run', () => {
     const requires = shouldRequirePrompt(['--model', 'gpt-5.1'], {});
     expect(requires).toBe(true);

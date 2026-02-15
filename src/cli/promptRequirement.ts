@@ -17,13 +17,13 @@ export function shouldRequirePrompt(rawArgs: string[], options: PromptCheckOptio
     return !options.prompt;
   }
   const firstArg = rawArgs[0];
+  const subcommandsWithoutRootPrompt = new Set(['status', 'session', 'restart', 'followup', 'serve', 'bridge', 'tui']);
   const bypassPrompt = Boolean(
     options.session ||
       options.execSession ||
       options.status ||
       options.debugHelp ||
-      firstArg === 'status' ||
-      firstArg === 'session',
+      subcommandsWithoutRootPrompt.has(firstArg),
   );
 
   const requiresPrompt = options.renderMarkdown || Boolean(options.preview) || Boolean(options.dryRun) || !bypassPrompt;

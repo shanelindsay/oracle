@@ -1,0 +1,116 @@
+import { describe, expect, test } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { sessionStore } from '../../src/sessionStore.js';
+import { setOracleHomeDirOverrideForTest } from '../../src/oracleHome.js';
+
+const execFileAsync = promisify(execFile);
+const CLI_ENTRY = path.join(process.cwd(), 'bin', 'oracle-cli.ts');
+const INTEGRATION_TIMEOUT = process.platform === 'win32' ? 60000 : 30000;
+
+function toStderr(error: unknown): string {
+  if (error && typeof error === 'object' && 'stderr' in error) {
+    return String((error as { stderr?: unknown }).stderr ?? '');
+  }
+  return String(error);
+}
+
+async function runCliExpectFailure(args: string[], oracleHome: string): Promise<string> {
+  try {
+    await execFileAsync(
+      process.execPath,
+      ['--import', 'tsx', CLI_ENTRY, ...args],
+      {
+        env: {
+          ...process.env,
+          // biome-ignore lint/style/useNamingConvention: env var name
+          ORACLE_HOME_DIR: oracleHome,
+          // biome-ignore lint/style/useNamingConvention: env var name
+          ORACLE_DISABLE_KEYTAR: '1',
+          // biome-ignore lint/style/useNamingConvention: env var name
+          ORACLE_NO_DETACH: '1',
+        },
+      },
+    );
+    throw new Error('Expected oracle CLI to fail but it succeeded.');
+  } catch (error) {
+    return toStderr(error);
+  }
+}
+
+describe('followup command integration', () => {
+  test('requires a follow-up prompt', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-prompt-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const meta = await sessionStore.createSession(
+        {
+          prompt: 'Seed browser session',
+          model: 'gpt-5.2-pro',
+          mode: 'browser',
+          browserConfig: {
+            url: 'https://chatgpt.com/g/g-p-abc/c/69911260-768c-8397-8163-a32cff69f7f2',
+          },
+        },
+        process.cwd(),
+      );
+
+      const stderr = await runCliExpectFailure(['followup', meta.id], oracleHome);
+      expect(stderr).toMatch(/Follow-up prompt is required/i);
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
+
+  test('rejects follow-up against non-browser sessions', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-mode-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const meta = await sessionStore.createSession(
+        {
+          prompt: 'Seed api session',
+          model: 'gpt-5.1',
+          mode: 'api',
+        },
+        process.cwd(),
+      );
+
+      const stderr = await runCliExpectFailure(['followup', meta.id, '--prompt', 'Continue this thread'], oracleHome);
+      expect(stderr).toMatch(/is not a browser session/i);
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
+
+  test('errors when no thread URL can be recovered', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-thread-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const meta = await sessionStore.createSession(
+        {
+          prompt: 'Seed browser session without runtime',
+          model: 'gpt-5.2-pro',
+          mode: 'browser',
+          browserConfig: {
+            url: 'https://chatgpt.com/g/g-p-abc/project',
+          },
+        },
+        process.cwd(),
+      );
+
+      const stderr = await runCliExpectFailure(['followup', meta.id, '--prompt', 'Continue this thread'], oracleHome);
+      expect(stderr).toMatch(/does not have a recoverable thread URL/i);
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
+});
