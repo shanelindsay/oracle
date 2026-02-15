@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
-import { __test__ as promptComposer } from '../../src/browser/actions/promptComposer.js';
+import { submitPrompt, __test__ as promptComposer } from '../../src/browser/actions/promptComposer.js';
+import { BrowserAutomationError } from '../../src/oracle/errors.js';
 
 describe('promptComposer', () => {
   test('does not treat cleared composer + stop button as committed without a new turn', async () => {
@@ -16,9 +17,7 @@ describe('promptComposer', () => {
               value: {
                 baseline: 10,
                 turnsCount: 10,
-                userMatched: false,
-                prefixMatched: false,
-                lastMatched: false,
+                lastUserMatched: false,
                 hasNewTurn: false,
                 stopVisible: true,
                 assistantVisible: false,
@@ -39,25 +38,50 @@ describe('promptComposer', () => {
     }
   });
 
-  test('allows prompt match even if baseline turn count cannot be read', async () => {
+  test('does not allow prompt match when baseline is unknown without stop-button confirmation', async () => {
     const runtime = {
       evaluate: vi
         .fn()
         // Baseline read fails
         .mockRejectedValueOnce(new Error('turn read failed'))
-        // First poll shows prompt match (baseline unknown)
+        // Polls show stale prompt match, but no stop-button confirmation.
+        .mockResolvedValue({
+          result: {
+            value: {
+              baseline: -1,
+              turnsCount: 1,
+              lastUserMatched: true,
+              hasNewTurn: false,
+              stopVisible: false,
+              assistantVisible: true,
+              composerCleared: true,
+              inConversation: true,
+            },
+          },
+        }),
+    } as unknown as { evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown> };
+
+    await expect(promptComposer.verifyPromptCommitted(runtime as never, 'hello', 150)).rejects.toThrow(/prompt did not appear/i);
+  });
+
+  test('allows strict fallback when baseline is unknown but stop button confirms send', async () => {
+    const runtime = {
+      evaluate: vi
+        .fn()
+        // Baseline read fails
+        .mockRejectedValueOnce(new Error('turn read failed'))
+        // First poll shows a matching user turn with send confirmation.
         .mockResolvedValueOnce({
           result: {
             value: {
               baseline: -1,
               turnsCount: 1,
-              userMatched: true,
-              prefixMatched: false,
-              lastMatched: true,
+              lastUserMatched: true,
+              promptMatched: true,
               hasNewTurn: false,
-              stopVisible: false,
-              assistantVisible: false,
-              composerCleared: false,
+              stopVisible: true,
+              assistantVisible: true,
+              composerCleared: true,
               inConversation: true,
             },
           },
@@ -65,5 +89,38 @@ describe('promptComposer', () => {
     } as unknown as { evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown> };
 
     await expect(promptComposer.verifyPromptCommitted(runtime as never, 'hello', 150)).resolves.toBe(1);
+  });
+
+  test('fails when prompt lands only in hidden fallback textarea', async () => {
+    const evaluate = vi
+      .fn()
+      // waitForDomReady
+      .mockResolvedValueOnce({ result: { value: { ready: true, composer: true, hasVisibleInput: true, fileInput: false } } })
+      // focus textarea
+      .mockResolvedValueOnce({ result: { value: { focused: true } } })
+      // pre-fallback verification (insertText miss)
+      .mockResolvedValueOnce({ result: { value: { editorText: '', fallbackValue: '', activeValue: '' } } })
+      // fallback injection script
+      .mockResolvedValueOnce({ result: { value: null } })
+      // post-fallback verification: only hidden fallback has text
+      .mockResolvedValueOnce({ result: { value: { editorText: '', fallbackValue: 'hello', activeValue: '' } } });
+
+    const runtime = { evaluate } as unknown as { evaluate: (args: unknown) => Promise<unknown> };
+    const input = {
+      insertText: vi.fn().mockResolvedValue(undefined),
+      dispatchKeyEvent: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await expect(
+      submitPrompt(
+        {
+          runtime: runtime as never,
+          input: input as never,
+        },
+        'hello',
+        vi.fn() as never,
+      ),
+    ).rejects.toBeInstanceOf(BrowserAutomationError);
+    expect(input.dispatchKeyEvent).not.toHaveBeenCalled();
   });
 });

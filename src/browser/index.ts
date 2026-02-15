@@ -40,7 +40,7 @@ import { formatElapsed } from '../oracle/format.js';
 import { CHATGPT_URL, CONVERSATION_TURN_SELECTOR, DEFAULT_MODEL_STRATEGY } from './constants.js';
 import type { LaunchedChrome } from 'chrome-launcher';
 import { BrowserAutomationError } from '../oracle/errors.js';
-import { alignPromptEchoPair, buildPromptEchoMatcher } from './reattachHelpers.js';
+import { alignPromptEchoPair, buildPromptEchoMatcher, openConversationFromSidebarWithRetry } from './reattachHelpers.js';
 import type { ProfileRunLock } from './profileState.js';
 import {
   cleanupStaleProfileState,
@@ -302,16 +302,50 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       waitForLogin({ runtime: Runtime, logger, appliedCookies, manualLogin, timeoutMs: config.timeoutMs }),
     );
 
+    const strictConversationTarget = isConversationUrl(config.url);
+    const targetConversationId = strictConversationTarget ? extractConversationIdFromUrl(config.url) : undefined;
+    const projectNavigationUrl = strictConversationTarget ? deriveProjectUrlFromConversationUrl(config.url) : null;
+    const initialNavigationUrl = projectNavigationUrl ?? config.url;
     if (config.url !== baseUrl) {
+      if (strictConversationTarget) {
+        logger('[browser] Targeting a specific thread URL; disabling base URL fallback for this run.');
+      }
       await raceWithDisconnect(
         navigateToPromptReadyWithFallback(Page, Runtime, {
-          url: config.url,
-          fallbackUrl: baseUrl,
+          url: initialNavigationUrl,
+          fallbackUrl: strictConversationTarget ? undefined : baseUrl,
           timeoutMs: config.inputTimeoutMs,
           headless: config.headless,
           logger,
         }),
       );
+      if (strictConversationTarget && targetConversationId && projectNavigationUrl) {
+        const openedFromSidebar = await raceWithDisconnect(
+          openConversationFromSidebarWithRetry(
+            Runtime,
+            {
+              conversationId: targetConversationId,
+              preferProjects: false,
+            },
+            12_000,
+          ),
+        ).catch(() => false);
+        if (openedFromSidebar) {
+          logger(`[browser] Opened target thread from project sidebar (/c/${targetConversationId}).`);
+          await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
+        } else {
+          logger('[browser] Could not open target thread from sidebar; retrying direct thread URL.');
+          await raceWithDisconnect(
+            navigateToPromptReadyWithFallback(Page, Runtime, {
+              url: config.url,
+              fallbackUrl: undefined,
+              timeoutMs: config.inputTimeoutMs,
+              headless: config.headless,
+              logger,
+            }),
+          );
+        }
+      }
     } else {
       await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
     }
@@ -348,6 +382,35 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           logger(`[reattach] chrome port=${chrome.port} host=${chromeHost}${suffix}`);
         }
         await emitRuntimeHint();
+      }
+    };
+    const expectedConversationId = extractConversationIdFromUrl(config.url);
+    const ensureExpectedConversation = async (label: string): Promise<void> => {
+      if (!expectedConversationId) {
+        return;
+      }
+      const currentUrl = await readConversationUrl(Runtime);
+      const currentConversationId = currentUrl ? extractConversationIdFromUrl(currentUrl) : undefined;
+      if (currentConversationId === expectedConversationId) {
+        return;
+      }
+      logger(
+        `[browser] Conversation drift detected (${label}); expected /c/${expectedConversationId}, got ${currentUrl ?? 'unknown'}. Restoring target thread.`,
+      );
+      await raceWithDisconnect(Page.navigate({ url: config.url }));
+      await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
+      await captureRuntimeSnapshot().catch(() => undefined);
+      const restoredUrl = await readConversationUrl(Runtime);
+      const restoredConversationId = restoredUrl ? extractConversationIdFromUrl(restoredUrl) : undefined;
+      if (restoredConversationId !== expectedConversationId) {
+        throw new BrowserAutomationError('Target ChatGPT thread is not active; aborting before send.', {
+          stage: 'prepare-thread',
+          details: {
+            expectedConversationId,
+            currentConversationId: restoredConversationId ?? null,
+            currentUrl: restoredUrl ?? null,
+          },
+        });
       }
     };
     let conversationHintInFlight: Promise<boolean> | null = null;
@@ -450,6 +513,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       await handle.release().catch(() => undefined);
     };
     const submitOnce = async (prompt: string, submissionAttachments: BrowserAttachment[]) => {
+      await ensureExpectedConversation('submit-once');
       const baselineSnapshot = await readAssistantSnapshot(Runtime).catch(() => null);
       const baselineAssistantText =
         typeof baselineSnapshot?.text === 'string' ? baselineSnapshot.text.trim() : '';
@@ -1231,6 +1295,43 @@ async function runRemoteBrowserMode(
       }
       return false;
     };
+    const expectedConversationId = extractConversationIdFromUrl(config.url);
+    const ensureExpectedConversation = async (label: string): Promise<void> => {
+      if (!expectedConversationId) {
+        return;
+      }
+      const currentUrl = await readConversationUrl(Runtime);
+      const currentConversationId = currentUrl ? extractConversationIdFromUrl(currentUrl) : undefined;
+      if (currentConversationId === expectedConversationId) {
+        return;
+      }
+      logger(
+        `[browser] Conversation drift detected (${label}); expected /c/${expectedConversationId}, got ${currentUrl ?? 'unknown'}. Restoring target thread.`,
+      );
+      await Page.navigate({ url: config.url });
+      await ensurePromptReady(Runtime, config.inputTimeoutMs, logger);
+      try {
+        const refreshed = await Runtime.evaluate({ expression: 'location.href', returnByValue: true });
+        if (typeof refreshed?.result?.value === 'string') {
+          lastUrl = refreshed.result.value;
+        }
+      } catch {
+        // ignore
+      }
+      await emitRuntimeHint();
+      const restoredUrl = await readConversationUrl(Runtime);
+      const restoredConversationId = restoredUrl ? extractConversationIdFromUrl(restoredUrl) : undefined;
+      if (restoredConversationId !== expectedConversationId) {
+        throw new BrowserAutomationError('Target ChatGPT thread is not active; aborting before send.', {
+          stage: 'prepare-thread',
+          details: {
+            expectedConversationId,
+            currentConversationId: restoredConversationId ?? null,
+            currentUrl: restoredUrl ?? null,
+          },
+        });
+      }
+    };
 
     const modelStrategy = config.modelStrategy ?? DEFAULT_MODEL_STRATEGY;
     if (config.desiredModel && modelStrategy !== 'ignore') {
@@ -1266,6 +1367,7 @@ async function runRemoteBrowserMode(
     }
 
     const submitOnce = async (prompt: string, submissionAttachments: BrowserAttachment[]) => {
+      await ensureExpectedConversation('submit-once');
       const baselineSnapshot = await readAssistantSnapshot(Runtime).catch(() => null);
       const baselineAssistantText =
         typeof baselineSnapshot?.text === 'string' ? baselineSnapshot.text.trim() : '';
@@ -1855,21 +1957,32 @@ async function readConversationTurnCount(
   logger?: BrowserLogger,
 ): Promise<number | null> {
   const selectorLiteral = JSON.stringify(CONVERSATION_TURN_SELECTOR);
-  const attempts = 4;
+  const attempts = 10;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       const { result } = await Runtime.evaluate({
-        expression: `document.querySelectorAll(${selectorLiteral}).length`,
+        expression: `(() => {
+          const count = document.querySelectorAll(${selectorLiteral}).length;
+          const href = typeof location === 'object' && location.href ? String(location.href) : '';
+          const inConversation = /\\/c\\/[a-z0-9-]+/i.test(href);
+          return { count, inConversation };
+        })()`,
         returnByValue: true,
       });
-      const raw = typeof result?.value === 'number' ? result.value : Number(result?.value);
+      const payload = result?.value as { count?: number; inConversation?: boolean } | undefined;
+      const raw = typeof payload?.count === 'number' ? payload.count : Number(payload?.count);
       if (!Number.isFinite(raw)) {
         throw new Error('Turn count not numeric');
       }
-      return Math.max(0, Math.floor(raw));
+      const count = Math.max(0, Math.floor(raw));
+      if (payload?.inConversation && count === 0 && attempt < attempts - 1) {
+        await delay(300);
+        continue;
+      }
+      return count;
     } catch (error) {
       if (attempt < attempts - 1) {
-        await delay(150);
+        await delay(250);
         continue;
       }
       if (logger?.verbose) {
@@ -1978,6 +2091,19 @@ function isWsl(): boolean {
 function extractConversationIdFromUrl(url: string): string | undefined {
   const match = url.match(/\/c\/([a-zA-Z0-9-]+)/);
   return match?.[1];
+}
+
+function deriveProjectUrlFromConversationUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    const nextPath = parsed.pathname.replace(/\/c\/[a-zA-Z0-9-]+\/?$/u, '/project');
+    if (!nextPath || nextPath === parsed.pathname) {
+      return null;
+    }
+    return `${parsed.origin}${nextPath}`;
+  } catch {
+    return null;
+  }
 }
 
 async function resolveUserDataBaseDir(): Promise<string> {

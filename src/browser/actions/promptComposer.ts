@@ -69,17 +69,43 @@ export async function submitPrompt(
       };
 
       const candidates = [];
+      const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
       for (const selector of SELECTORS) {
-        const node = document.querySelector(selector);
-        if (node) {
-          candidates.push(node);
+        const nodes = Array.from(document.querySelectorAll(selector));
+        for (const node of nodes) {
+          if (
+            hasPrimaryEditor &&
+            node instanceof HTMLTextAreaElement &&
+            node.getAttribute('name') === 'prompt-textarea'
+          ) {
+            continue;
+          }
+          candidates.push({ node, selector });
         }
       }
-      const preferred = candidates.find((node) => isVisible(node)) || candidates[0];
-      if (preferred && focusNode(preferred)) {
-        return { focused: true };
+      const preferred = candidates.find((entry) => isVisible(entry.node)) || null;
+      if (preferred && focusNode(preferred.node)) {
+        const rect =
+          preferred.node && typeof preferred.node.getBoundingClientRect === 'function'
+            ? preferred.node.getBoundingClientRect()
+            : null;
+        const root =
+          preferred.node?.closest?.('[data-testid*="composer"], [data-testid*="chat-input"], form, [role="form"]') ||
+          null;
+        return {
+          focused: true,
+          selector: preferred.selector,
+          tag: preferred.node?.tagName ?? '',
+          contentEditable: Boolean(preferred.node?.isContentEditable),
+          rectTop: rect?.top ?? null,
+          rectBottom: rect?.bottom ?? null,
+          rectHeight: rect?.height ?? null,
+          rootTag: root?.tagName ?? null,
+          rootTestId: root?.getAttribute?.('data-testid') ?? null,
+          rootRole: root?.getAttribute?.('role') ?? null,
+        };
       }
-      return { focused: false };
+      return { focused: false, reason: candidates.length > 0 ? 'no-visible-input' : 'no-input' };
     })()`,
     returnByValue: true,
     awaitPromise: true,
@@ -87,6 +113,11 @@ export async function submitPrompt(
   if (!focusResult.result?.value?.focused) {
     await logDomFailure(runtime, logger, 'focus-textarea');
     throw new Error('Failed to focus prompt textarea');
+  }
+  if (logger?.verbose) {
+    logger(
+      `[browser] composer focus target: selector=${focusResult.result?.value?.selector ?? 'unknown'} tag=${focusResult.result?.value?.tag ?? 'unknown'} contentEditable=${Boolean(focusResult.result?.value?.contentEditable)} rectTop=${focusResult.result?.value?.rectTop ?? 'n/a'} rectBottom=${focusResult.result?.value?.rectBottom ?? 'n/a'} root=${focusResult.result?.value?.rootTag ?? 'n/a'}:${focusResult.result?.value?.rootTestId ?? '-'} role=${focusResult.result?.value?.rootRole ?? '-'}`,
+    );
   }
 
   await input.insertText({ text: prompt });
@@ -112,9 +143,22 @@ export async function submitPrompt(
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       };
-      const candidates = inputSelectors
-        .map((selector) => document.querySelector(selector))
-        .filter((node) => Boolean(node));
+      const candidates = [];
+      const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+      for (const selector of inputSelectors) {
+        for (const node of Array.from(document.querySelectorAll(selector))) {
+          if (
+            hasPrimaryEditor &&
+            node instanceof HTMLTextAreaElement &&
+            node.getAttribute('name') === 'prompt-textarea'
+          ) {
+            continue;
+          }
+          if (!candidates.includes(node)) {
+            candidates.push(node);
+          }
+        }
+      }
       const active = candidates.find((node) => isVisible(node)) || candidates[0] || null;
       return {
         editorText: editor?.innerText ?? '',
@@ -131,10 +175,80 @@ export async function submitPrompt(
   const editorTextTrimmed = editorTextRaw?.trim?.() ?? '';
   const fallbackValueTrimmed = fallbackValueRaw?.trim?.() ?? '';
   const activeValueTrimmed = activeValueRaw?.trim?.() ?? '';
-  if (!editorTextTrimmed && !fallbackValueTrimmed && !activeValueTrimmed) {
-    // Learned: occasionally Input.insertText doesn't land in the editor; force textContent/value + input events.
+  const normalizeForMatch = (value: string): string => value.replace(/\s+/g, ' ').trim();
+  const normalizedPrompt = normalizeForMatch(prompt);
+  const normalizedPromptPrefix =
+    normalizedPrompt.length > 30 ? normalizedPrompt.slice(0, Math.min(200, normalizedPrompt.length)) : '';
+  const containsPrompt = (value: string): boolean => {
+    const normalizedValue = normalizeForMatch(value);
+    if (!normalizedValue || !normalizedPrompt) {
+      return false;
+    }
+    return (
+      normalizedValue.includes(normalizedPrompt) ||
+      (normalizedPromptPrefix.length > 0 && normalizedValue.includes(normalizedPromptPrefix))
+    );
+  };
+  const promptVisibleBeforeSend =
+    containsPrompt(editorTextTrimmed) ||
+    containsPrompt(fallbackValueTrimmed) ||
+    containsPrompt(activeValueTrimmed);
+  if (logger?.verbose) {
+    logger(
+      `[browser] composer pre-send: editor=${editorTextTrimmed.length} fallback=${fallbackValueTrimmed.length} active=${activeValueTrimmed.length} promptVisible=${promptVisibleBeforeSend}`,
+    );
+  }
+  if (!promptVisibleBeforeSend) {
+    // Learned: occasionally Input.insertText doesn't land in the editor; force visible composer targets directly.
     await runtime.evaluate({
       expression: `(() => {
+        const inputSelectors = ${JSON.stringify(INPUT_SELECTORS)};
+        const isVisible = (node) => {
+          if (!(node instanceof HTMLElement)) return false;
+          const rect = node.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          const style = window.getComputedStyle(node);
+          if (!style) return false;
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const setNodeValue = (node) => {
+          if (!(node instanceof HTMLElement)) return;
+          if (node instanceof HTMLTextAreaElement) {
+            node.value = ${encodedPrompt};
+            node.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${encodedPrompt}, inputType: 'insertFromPaste' }));
+            node.dispatchEvent(new Event('change', { bubbles: true }));
+            return;
+          }
+          if (node.isContentEditable || node.getAttribute('contenteditable') === 'true') {
+            node.textContent = ${encodedPrompt};
+            node.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${encodedPrompt}, inputType: 'insertFromPaste' }));
+            return;
+          }
+          node.textContent = ${encodedPrompt};
+          node.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${encodedPrompt}, inputType: 'insertFromPaste' }));
+        };
+        const candidates = [];
+        const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+        for (const selector of inputSelectors) {
+          for (const node of Array.from(document.querySelectorAll(selector))) {
+            if (!(node instanceof HTMLElement)) continue;
+            if (
+              hasPrimaryEditor &&
+              node instanceof HTMLTextAreaElement &&
+              node.getAttribute('name') === 'prompt-textarea'
+            ) {
+              continue;
+            }
+            if (!candidates.includes(node)) {
+              candidates.push(node);
+            }
+          }
+        }
+        const visibleCandidates = candidates.filter((node) => isVisible(node));
+        const targets = visibleCandidates.length > 0 ? visibleCandidates : candidates;
+        for (const target of targets) {
+          setNodeValue(target);
+        }
         const fallback = document.querySelector(${fallbackSelectorLiteral});
         if (fallback) {
           fallback.value = ${encodedPrompt};
@@ -167,9 +281,22 @@ export async function submitPrompt(
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       };
-      const candidates = inputSelectors
-        .map((selector) => document.querySelector(selector))
-        .filter((node) => Boolean(node));
+      const candidates = [];
+      const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+      for (const selector of inputSelectors) {
+        for (const node of Array.from(document.querySelectorAll(selector))) {
+          if (
+            hasPrimaryEditor &&
+            node instanceof HTMLTextAreaElement &&
+            node.getAttribute('name') === 'prompt-textarea'
+          ) {
+            continue;
+          }
+          if (!candidates.includes(node)) {
+            candidates.push(node);
+          }
+        }
+      }
       const active = candidates.find((node) => isVisible(node)) || candidates[0] || null;
       return {
         editorText: editor?.innerText ?? '',
@@ -182,6 +309,36 @@ export async function submitPrompt(
   const observedEditor = postVerification.result?.value?.editorText ?? '';
   const observedFallback = postVerification.result?.value?.fallbackValue ?? '';
   const observedActive = postVerification.result?.value?.activeValue ?? '';
+  const observedEditorTrimmed = observedEditor.trim();
+  const observedFallbackTrimmed = observedFallback.trim();
+  const observedActiveTrimmed = observedActive.trim();
+  const promptVisibleAfterInjection =
+    containsPrompt(observedEditorTrimmed) ||
+    containsPrompt(observedFallbackTrimmed) ||
+    containsPrompt(observedActiveTrimmed);
+  if (logger?.verbose) {
+    logger(
+      `[browser] composer post-inject: editor=${observedEditorTrimmed.length} fallback=${observedFallbackTrimmed.length} active=${observedActiveTrimmed.length} promptVisible=${promptVisibleAfterInjection}`,
+    );
+  }
+  if (!promptVisibleAfterInjection) {
+    await logDomFailure(runtime, logger, 'prompt-missing-after-inject');
+    throw new BrowserAutomationError('Prompt text is not present in the composer after injection.', {
+      stage: 'submit-prompt',
+      code: 'prompt-missing',
+      promptLength: prompt.length,
+      observedLength: Math.max(observedEditor.length, observedFallback.length, observedActive.length),
+    });
+  }
+  if (!observedEditorTrimmed && !observedActiveTrimmed && observedFallbackTrimmed) {
+    await logDomFailure(runtime, logger, 'prompt-hidden-only');
+    throw new BrowserAutomationError('Prompt did not populate a visible composer input.', {
+      stage: 'submit-prompt',
+      code: 'prompt-hidden-only',
+      promptLength: prompt.length,
+      observedLength: observedFallback.length,
+    });
+  }
   const observedLength = Math.max(observedEditor.length, observedFallback.length, observedActive.length);
   if (promptLength >= 50_000 && observedLength > 0 && observedLength < promptLength - 2_000) {
     // Learned: very large prompts can truncate silently; fail fast so we can fall back to file uploads.
@@ -194,26 +351,46 @@ export async function submitPrompt(
     });
   }
 
-  const clicked = await attemptSendButton(runtime, logger, deps?.attachmentNames);
-  if (!clicked) {
-    await input.dispatchKeyEvent({
-      type: 'keyDown',
-      ...ENTER_KEY_EVENT,
-      text: ENTER_KEY_TEXT,
-      unmodifiedText: ENTER_KEY_TEXT,
-    });
-    await input.dispatchKeyEvent({
-      type: 'keyUp',
-      ...ENTER_KEY_EVENT,
-    });
-    logger('Submitted prompt via Enter key');
-  } else {
-    logger('Clicked send button');
-  }
-
   const commitTimeoutMs = Math.max(60_000, deps.inputTimeoutMs ?? 0);
-  // Learned: the send button can succeed but the turn doesn't appear immediately; verify commit via turns/stop button.
-  return await verifyPromptCommitted(runtime, prompt, commitTimeoutMs, logger, deps.baselineTurns ?? undefined);
+  const clickedBeforeEnter = await attemptSendButton(runtime, input, logger, deps?.attachmentNames);
+  if (clickedBeforeEnter) {
+    logger('Clicked send button.');
+    try {
+      return await verifyPromptCommitted(runtime, prompt, commitTimeoutMs, logger, deps.baselineTurns ?? undefined);
+    } catch {
+      logger('Send-button submit not confirmed; retrying with Enter key.');
+    }
+  }
+  await input.dispatchKeyEvent({
+    type: 'keyDown',
+    ...ENTER_KEY_EVENT,
+    text: ENTER_KEY_TEXT,
+    unmodifiedText: ENTER_KEY_TEXT,
+  });
+  await input.dispatchKeyEvent({
+    type: 'keyUp',
+    ...ENTER_KEY_EVENT,
+  });
+  logger('Submitted prompt via Enter key');
+  try {
+    return await verifyPromptCommitted(runtime, prompt, commitTimeoutMs, logger, deps.baselineTurns ?? undefined);
+  } catch (enterError) {
+    const submitted = await attemptFormSubmit(runtime);
+    if (submitted) {
+      logger('Enter-key submit not confirmed; submitted composer form and retrying commit check.');
+      try {
+        return await verifyPromptCommitted(runtime, prompt, commitTimeoutMs, logger, deps.baselineTurns ?? undefined);
+      } catch {
+        // Fall through to send-button fallback.
+      }
+    }
+    const clicked = await attemptSendButton(runtime, input, logger, deps?.attachmentNames);
+    if (!clicked) {
+      throw enterError;
+    }
+    logger('Enter-key submit not confirmed; clicked send button and retrying commit check.');
+    return await verifyPromptCommitted(runtime, prompt, commitTimeoutMs, logger, deps.baselineTurns ?? undefined);
+  }
 }
 
 export async function clearPromptComposer(Runtime: ChromeClient['Runtime'], logger: BrowserLogger) {
@@ -237,9 +414,14 @@ export async function clearPromptComposer(Runtime: ChromeClient['Runtime'], logg
         editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: '', inputType: 'deleteByCut' }));
         cleared = true;
       }
-      const nodes = inputSelectors
-        .map((selector) => document.querySelector(selector))
-        .filter((node) => Boolean(node));
+      const nodes = [];
+      for (const selector of inputSelectors) {
+        for (const node of Array.from(document.querySelectorAll(selector))) {
+          if (!nodes.includes(node)) {
+            nodes.push(node);
+          }
+        }
+      }
       for (const node of nodes) {
         if (!node) continue;
         if (node instanceof HTMLTextAreaElement) {
@@ -273,13 +455,35 @@ async function waitForDomReady(Runtime: ChromeClient['Runtime'], logger?: Browse
       expression: `(() => {
         const ready = document.readyState === 'complete';
         const composer = document.querySelector('[data-testid*="composer"]') || document.querySelector('form');
+        const selectors = ${JSON.stringify(INPUT_SELECTORS)};
+        const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+        const isVisible = (node) => {
+          if (!(node instanceof HTMLElement)) return false;
+          const rect = node.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          const style = window.getComputedStyle(node);
+          if (!style) return false;
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        };
+        const hasVisibleInput = selectors.some((selector) =>
+          Array.from(document.querySelectorAll(selector)).some((node) => {
+            if (
+              hasPrimaryEditor &&
+              node instanceof HTMLTextAreaElement &&
+              node.getAttribute('name') === 'prompt-textarea'
+            ) {
+              return false;
+            }
+            return isVisible(node);
+          }),
+        );
         const fileInput = document.querySelector('input[type="file"]');
-        return { ready, composer: Boolean(composer), fileInput: Boolean(fileInput) };
+        return { ready, composer: Boolean(composer), hasVisibleInput, fileInput: Boolean(fileInput) };
       })()`,
       returnByValue: true,
     });
-    const value = result?.value as { ready?: boolean; composer?: boolean; fileInput?: boolean } | undefined;
-    if (value?.ready && value.composer) {
+    const value = result?.value as { ready?: boolean; composer?: boolean; hasVisibleInput?: boolean; fileInput?: boolean } | undefined;
+    if (value?.ready && value.composer && value.hasVisibleInput) {
       return;
     }
     await delay(150);
@@ -328,29 +532,214 @@ export function buildAttachmentReadyExpressionForTest(attachmentNames: string[])
 
 async function attemptSendButton(
   Runtime: ChromeClient['Runtime'],
-  _logger?: BrowserLogger,
+  Input: ChromeClient['Input'] | undefined,
+  logger?: BrowserLogger,
   attachmentNames?: string[],
 ): Promise<boolean> {
-  const script = `(() => {
+  const locateScript = `(() => {
+    const selectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
+    const inputSelectors = ${JSON.stringify(INPUT_SELECTORS)};
+    const isVisible = (node) => {
+      if (!(node instanceof HTMLElement)) return false;
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const style = window.getComputedStyle(node);
+      if (!style) return false;
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.pointerEvents !== 'none';
+    };
+    const isDisabled = (button) => {
+      if (!(button instanceof HTMLElement)) return true;
+      const ariaDisabled = button.getAttribute('aria-disabled');
+      const dataDisabled = button.getAttribute('data-disabled');
+      if (button.hasAttribute('disabled') || ariaDisabled === 'true' || dataDisabled === 'true') {
+        return true;
+      }
+      const style = window.getComputedStyle(button);
+      return style.pointerEvents === 'none' || style.display === 'none';
+    };
+    const looksSendButton = (button) => {
+      if (!(button instanceof HTMLElement)) return false;
+      const testId = (button.getAttribute('data-testid') || '').toLowerCase();
+      const aria = (button.getAttribute('aria-label') || '').toLowerCase();
+      const title = (button.getAttribute('title') || '').toLowerCase();
+      const text = (button.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+      return (
+        testId.includes('send') ||
+        aria.includes('send') ||
+        title.includes('send') ||
+        /\\bsend\\b/.test(text)
+      );
+    };
+    const inputCandidates = [];
+    const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+    for (const selector of inputSelectors) {
+      for (const node of Array.from(document.querySelectorAll(selector))) {
+        if (!(node instanceof HTMLElement)) continue;
+        if (
+          hasPrimaryEditor &&
+          node instanceof HTMLTextAreaElement &&
+          node.getAttribute('name') === 'prompt-textarea'
+        ) {
+          continue;
+        }
+        if (!inputCandidates.includes(node)) {
+          inputCandidates.push(node);
+        }
+      }
+    }
+    const activeInput = inputCandidates.find((node) => isVisible(node)) || null;
+    if (!activeInput) {
+      return { status: 'missing' };
+    }
+    const seen = new Set();
+    const enabledButtons = [];
+    let sawButton = false;
+    const collectButtons = (root) => {
+      if (!root || typeof root.querySelectorAll !== 'function') return;
+      for (const selector of selectors) {
+        const matches = root.querySelectorAll(selector);
+        for (const button of matches) {
+          if (!(button instanceof HTMLElement)) continue;
+          if (seen.has(button)) continue;
+          seen.add(button);
+          if (!isVisible(button)) continue;
+          if (!looksSendButton(button)) continue;
+          sawButton = true;
+          if (!isDisabled(button)) {
+            enabledButtons.push({ button, selector });
+          }
+        }
+      }
+    };
+    const composerRoot =
+      activeInput.closest('[data-testid*="composer"], [data-testid*="chat-input"], form, [role="form"]') ||
+      activeInput.parentElement;
+    if (composerRoot) {
+      collectButtons(composerRoot);
+    }
+    const form = activeInput.closest('form');
+    if (form && form !== composerRoot) {
+      collectButtons(form);
+    }
+    if (enabledButtons.length === 0) {
+      collectButtons(document);
+    }
+    if (enabledButtons.length === 0) {
+      return { status: sawButton ? 'disabled' : 'missing' };
+    }
+    const target = enabledButtons[0];
+    const button = target.button;
+    button.scrollIntoView({ block: 'center', inline: 'center' });
+    const rect = button.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return { status: 'disabled' };
+    }
+    return {
+      status: 'ready',
+      selector: target.selector,
+      testId: button.getAttribute('data-testid') || '',
+      ariaLabel: button.getAttribute('aria-label') || '',
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+    };
+  })()`;
+  const syntheticClickScript = `(() => {
     ${buildClickDispatcher()}
     const selectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
-    let button = null;
-    for (const selector of selectors) {
-      button = document.querySelector(selector);
-      if (button) break;
+    const inputSelectors = ${JSON.stringify(INPUT_SELECTORS)};
+    const isVisible = (node) => {
+      if (!(node instanceof HTMLElement)) return false;
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const style = window.getComputedStyle(node);
+      if (!style) return false;
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.pointerEvents !== 'none';
+    };
+    const isDisabled = (button) => {
+      if (!(button instanceof HTMLElement)) return true;
+      const ariaDisabled = button.getAttribute('aria-disabled');
+      const dataDisabled = button.getAttribute('data-disabled');
+      if (
+        button.hasAttribute('disabled') ||
+        ariaDisabled === 'true' ||
+        dataDisabled === 'true'
+      ) {
+        return true;
+      }
+      const style = window.getComputedStyle(button);
+      return style.pointerEvents === 'none' || style.display === 'none';
+    };
+    const looksSendButton = (button) => {
+      if (!(button instanceof HTMLElement)) return false;
+      const testId = (button.getAttribute('data-testid') || '').toLowerCase();
+      const aria = (button.getAttribute('aria-label') || '').toLowerCase();
+      const title = (button.getAttribute('title') || '').toLowerCase();
+      const text = (button.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+      return (
+        testId.includes('send') ||
+        aria.includes('send') ||
+        title.includes('send') ||
+        /\\bsend\\b/.test(text)
+      );
+    };
+    const inputCandidates = [];
+    const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+    for (const selector of inputSelectors) {
+      for (const node of Array.from(document.querySelectorAll(selector))) {
+        if (!(node instanceof HTMLElement)) continue;
+        if (
+          hasPrimaryEditor &&
+          node instanceof HTMLTextAreaElement &&
+          node.getAttribute('name') === 'prompt-textarea'
+        ) {
+          continue;
+        }
+        if (!inputCandidates.includes(node)) {
+          inputCandidates.push(node);
+        }
+      }
     }
-    if (!button) return 'missing';
-    const ariaDisabled = button.getAttribute('aria-disabled');
-    const dataDisabled = button.getAttribute('data-disabled');
-    const style = window.getComputedStyle(button);
-    const disabled =
-      button.hasAttribute('disabled') ||
-      ariaDisabled === 'true' ||
-      dataDisabled === 'true' ||
-      style.pointerEvents === 'none' ||
-      style.display === 'none';
-    // Learned: some send buttons render but are inert; only click when truly enabled.
-    if (disabled) return 'disabled';
+    const activeInput = inputCandidates.find((node) => isVisible(node)) || null;
+    const seen = new Set();
+    const enabledButtons = [];
+    let sawButton = false;
+    const collectButtons = (root) => {
+      if (!root || typeof root.querySelectorAll !== 'function') return;
+      for (const selector of selectors) {
+        const matches = root.querySelectorAll(selector);
+        for (const button of matches) {
+          if (!(button instanceof HTMLElement)) continue;
+          if (seen.has(button)) continue;
+          seen.add(button);
+          if (!isVisible(button)) continue;
+          if (!looksSendButton(button)) continue;
+          sawButton = true;
+          if (!isDisabled(button)) {
+            enabledButtons.push(button);
+          }
+        }
+      }
+    };
+    if (!activeInput) {
+      return 'missing';
+    }
+    if (activeInput) {
+      const composerRoot =
+        activeInput.closest('[data-testid*="composer"], [data-testid*="chat-input"], form, [role="form"]') ||
+        activeInput.parentElement;
+      if (composerRoot) {
+        collectButtons(composerRoot);
+      }
+      const form = activeInput.closest('form');
+      if (form && form !== composerRoot) {
+        collectButtons(form);
+      }
+    }
+    collectButtons(document);
+    if (enabledButtons.length === 0) {
+      return sawButton ? 'disabled' : 'missing';
+    }
+    const button = enabledButtons[0];
     // Use unified pointer/mouse sequence to satisfy React handlers.
     dispatchClickSequence(button);
     return 'clicked';
@@ -369,16 +758,97 @@ async function attemptSendButton(
         continue;
       }
     }
-    const { result } = await Runtime.evaluate({ expression: script, returnByValue: true });
-    if (result.value === 'clicked') {
-      return true;
+    const located = await Runtime.evaluate({ expression: locateScript, returnByValue: true });
+    const location = (located?.result?.value ?? {}) as {
+      status?: string;
+      x?: number;
+      y?: number;
+      selector?: string;
+      testId?: string;
+      ariaLabel?: string;
+    };
+    if (location.status === 'ready') {
+      if (logger?.verbose) {
+        logger(
+          `[browser] send target: selector=${location.selector ?? 'unknown'} testId=${location.testId ?? '-'} aria=${location.ariaLabel ?? '-'}`,
+        );
+      }
+      if (
+        Input &&
+        typeof Input.dispatchMouseEvent === 'function' &&
+        typeof location.x === 'number' &&
+        typeof location.y === 'number'
+      ) {
+        try {
+          await Input.dispatchMouseEvent({ type: 'mouseMoved', x: location.x, y: location.y });
+          await Input.dispatchMouseEvent({ type: 'mousePressed', x: location.x, y: location.y, button: 'left', clickCount: 1 });
+          await Input.dispatchMouseEvent({ type: 'mouseReleased', x: location.x, y: location.y, button: 'left', clickCount: 1 });
+          return true;
+        } catch {
+          // Fall back to synthetic click below.
+        }
+      }
+      const clicked = await Runtime.evaluate({ expression: syntheticClickScript, returnByValue: true });
+      if (clicked?.result?.value === 'clicked') {
+        return true;
+      }
     }
-    if (result.value === 'missing') {
+    if (logger?.verbose && location.status) {
+      logger(`[browser] send target status: ${location.status}`);
+    }
+    if (location.status === 'missing') {
       break;
     }
     await delay(100);
   }
   return false;
+}
+
+async function attemptFormSubmit(Runtime: ChromeClient['Runtime']): Promise<boolean> {
+  const { result } = await Runtime.evaluate({
+    expression: `(() => {
+      const inputSelectors = ${JSON.stringify(INPUT_SELECTORS)};
+      const isVisible = (node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const rect = node.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const style = window.getComputedStyle(node);
+        if (!style) return false;
+        return style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const inputs = [];
+      const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+      for (const selector of inputSelectors) {
+        for (const node of Array.from(document.querySelectorAll(selector))) {
+          if (!(node instanceof HTMLElement)) continue;
+          if (
+            hasPrimaryEditor &&
+            node instanceof HTMLTextAreaElement &&
+            node.getAttribute('name') === 'prompt-textarea'
+          ) {
+            continue;
+          }
+          if (!inputs.includes(node)) {
+            inputs.push(node);
+          }
+        }
+      }
+      const activeInput = inputs.find((node) => isVisible(node)) || inputs[0] || null;
+      const form = activeInput?.closest('form') || document.querySelector('form');
+      if (!(form instanceof HTMLFormElement)) {
+        return 'missing';
+      }
+      if (typeof form.requestSubmit === 'function') {
+        form.requestSubmit();
+        return 'submitted';
+      }
+      const submitEvent = new Event('submit', { bubbles: true, cancelable: true });
+      const dispatched = form.dispatchEvent(submitEvent);
+      return dispatched ? 'submitted' : 'blocked';
+    })()`,
+    returnByValue: true,
+  });
+  return result?.value === 'submitted';
 }
 
 async function verifyPromptCommitted(
@@ -415,7 +885,7 @@ async function verifyPromptCommitted(
     }
   }
   const baselineLiteral = baseline ?? -1;
-  // Learned: ChatGPT can echo/format text; normalize markdown and use prefix matches to detect the sent prompt.
+  // Learned: ChatGPT can echo/format text; normalize markdown and verify the newest user turn, not any prior turn.
   const script = `(() => {
 		    const editor = document.querySelector(${primarySelectorLiteral});
 		    const fallback = document.querySelector(${fallbackSelectorLiteral});
@@ -432,7 +902,20 @@ async function verifyPromptCommitted(
 	    const normalizedPromptPrefix = normalizedPrompt.slice(0, 120);
 	    const CONVERSATION_SELECTOR = ${JSON.stringify(CONVERSATION_TURN_SELECTOR)};
 	    const articles = Array.from(document.querySelectorAll(CONVERSATION_SELECTOR));
-	    const normalizedTurns = articles.map((node) => normalize(node?.innerText));
+      const getRole = (node) => {
+        if (!node || typeof node.getAttribute !== 'function') return '';
+        const ownRole =
+          (node.getAttribute('data-message-author-role') || node.getAttribute('data-turn') || node.dataset?.messageAuthorRole || node.dataset?.turn || '').toLowerCase();
+        if (ownRole) return ownRole;
+        const nestedUser = node.querySelector('[data-message-author-role="user"], [data-turn="user"]');
+        if (nestedUser) return 'user';
+        const nestedAssistant = node.querySelector('[data-message-author-role="assistant"], [data-turn="assistant"]');
+        if (nestedAssistant) return 'assistant';
+        return '';
+      };
+	    const turns = articles.map((node) => ({ role: getRole(node), text: normalize(node?.innerText) }));
+      const normalizedTurns = turns.map((entry) => entry.text);
+      const userTurns = turns.filter((entry) => entry.role === 'user').map((entry) => entry.text);
 	    const readValue = (node) => {
 	      if (!node) return '';
 	      if (node instanceof HTMLTextAreaElement) return node.value ?? '';
@@ -443,23 +926,51 @@ async function verifyPromptCommitted(
 	      const rect = node.getBoundingClientRect();
 	      return rect.width > 0 && rect.height > 0;
 	    };
-	    const inputs = inputSelectors
-	      .map((selector) => document.querySelector(selector))
-	      .filter((node) => Boolean(node));
+	    const inputs = [];
+      const hasPrimaryEditor = Boolean(document.querySelector('#prompt-textarea'));
+	    for (const selector of inputSelectors) {
+	      for (const node of Array.from(document.querySelectorAll(selector))) {
+          if (
+            hasPrimaryEditor &&
+            node instanceof HTMLTextAreaElement &&
+            node.getAttribute('name') === 'prompt-textarea'
+          ) {
+            continue;
+          }
+	        if (!inputs.includes(node)) {
+	          inputs.push(node);
+	        }
+	      }
+	    }
 	    const visibleInputs = inputs.filter((node) => isVisible(node));
 	    const activeInputs = visibleInputs.length > 0 ? visibleInputs : inputs;
-	    const userMatched =
-	      normalizedPrompt.length > 0 && normalizedTurns.some((text) => text.includes(normalizedPrompt));
-	    const prefixMatched =
-	      normalizedPromptPrefix.length > 30 &&
-	      normalizedTurns.some((text) => text.includes(normalizedPromptPrefix));
-		    const lastTurn = normalizedTurns[normalizedTurns.length - 1] ?? '';
-		    const lastMatched =
-		      normalizedPrompt.length > 0 &&
-		      (lastTurn.includes(normalizedPrompt) ||
-		        (normalizedPromptPrefix.length > 30 && lastTurn.includes(normalizedPromptPrefix)));
+      const lastTurn = normalizedTurns[normalizedTurns.length - 1] ?? '';
+      const lastUserTurn = userTurns[userTurns.length - 1] ?? '';
+      const matchesPrompt = (text) =>
+        normalizedPrompt.length > 0 &&
+        (text.includes(normalizedPrompt) ||
+          (normalizedPromptPrefix.length > 30 && text.includes(normalizedPromptPrefix)));
+      const lastUserMatched =
+        normalizedPrompt.length > 0 &&
+        matchesPrompt(lastUserTurn);
 		    const baseline = ${baselineLiteral};
 		    const hasNewTurn = baseline < 0 ? false : normalizedTurns.length > baseline;
+      const lastMatchedTurnIndex = (() => {
+        for (let index = normalizedTurns.length - 1; index >= 0; index -= 1) {
+          if (matchesPrompt(normalizedTurns[index])) {
+            return index;
+          }
+        }
+        return -1;
+      })();
+      const matchedInRecentTurns = normalizedTurns
+        .slice(Math.max(0, normalizedTurns.length - 4))
+        .some((text) => matchesPrompt(text));
+      const matchedAfterBaseline =
+        baseline < 0
+          ? matchedInRecentTurns
+          : lastMatchedTurnIndex >= 0 && lastMatchedTurnIndex >= baseline;
+      const promptMatched = lastUserMatched || matchedAfterBaseline;
 		    const stopVisible = Boolean(document.querySelector(${stopSelectorLiteral}));
 		    const assistantVisible = Boolean(
 		      document.querySelector(${assistantSelectorLiteral}) ||
@@ -468,18 +979,17 @@ async function verifyPromptCommitted(
 	    // Learned: composer clearing + stop button or assistant presence is a reliable fallback signal.
       const editorValue = editor?.innerText ?? '';
       const fallbackValue = fallback?.value ?? '';
-      const activeEmpty =
-        activeInputs.length === 0 ? null : activeInputs.every((node) => !String(readValue(node)).trim());
-      const composerCleared = activeEmpty ?? !(String(editorValue).trim() || String(fallbackValue).trim());
+      const activeHasText =
+        activeInputs.length > 0 && activeInputs.some((node) => Boolean(String(readValue(node)).trim()));
+      const composerCleared = !(activeHasText || String(editorValue).trim() || String(fallbackValue).trim());
       const href = typeof location === 'object' && location.href ? location.href : '';
       const inConversation = /\\/c\\//.test(href);
 		    return {
         baseline,
-	      userMatched,
-	      prefixMatched,
-	      lastMatched,
-	      hasNewTurn,
-	      stopVisible,
+		      lastUserMatched,
+        promptMatched,
+		      hasNewTurn,
+		      stopVisible,
       assistantVisible,
       composerCleared,
       inConversation,
@@ -487,17 +997,18 @@ async function verifyPromptCommitted(
       fallbackValue,
       editorValue,
       lastTurn,
+      lastUserTurn,
+      lastMatchedTurnIndex,
       turnsCount: normalizedTurns.length,
     };
   })()`;
 
   while (Date.now() < deadline) {
-    const { result } = await Runtime.evaluate({ expression: script, returnByValue: true });
-    const info = result.value as {
+    const evaluation = await Runtime.evaluate({ expression: script, returnByValue: true }).catch(() => null);
+    const info = (evaluation?.result?.value ?? {}) as {
       baseline?: number;
-      userMatched?: boolean;
-      prefixMatched?: boolean;
-      lastMatched?: boolean;
+      lastUserMatched?: boolean;
+      promptMatched?: boolean;
       hasNewTurn?: boolean;
       stopVisible?: boolean;
       assistantVisible?: boolean;
@@ -505,17 +1016,24 @@ async function verifyPromptCommitted(
       inConversation?: boolean;
       turnsCount?: number;
     };
-    const turnsCount = (result.value as { turnsCount?: number } | undefined)?.turnsCount;
-    const matchesPrompt = Boolean(info?.lastMatched || info?.userMatched || info?.prefixMatched);
+    const turnsCount = info?.turnsCount;
     const baselineUnknown = typeof info?.baseline === 'number' ? info.baseline < 0 : baselineLiteral < 0;
-    if (matchesPrompt && (baselineUnknown || info?.hasNewTurn)) {
+    if (Boolean(info?.promptMatched) && Boolean(info?.hasNewTurn)) {
       return typeof turnsCount === 'number' && Number.isFinite(turnsCount) ? turnsCount : null;
     }
-    const fallbackCommit =
+    const fallbackCommitWithUnknownBaseline =
       info?.composerCleared &&
-      Boolean(info?.hasNewTurn) &&
-      ((info?.stopVisible ?? false) || info?.assistantVisible || info?.inConversation);
-    if (fallbackCommit) {
+      Boolean(info?.promptMatched) &&
+      baselineUnknown &&
+      Boolean(info?.stopVisible);
+    if (fallbackCommitWithUnknownBaseline) {
+      return typeof turnsCount === 'number' && Number.isFinite(turnsCount) ? turnsCount : null;
+    }
+    // Learned: some ChatGPT layouts omit stable user-role markers. When a new turn appears,
+    // the composer clears, and the stop button is visible, treat it as committed even without text match.
+    const fallbackCommitWithGenerationSignal =
+      Boolean(info?.hasNewTurn) && Boolean(info?.composerCleared) && Boolean(info?.stopVisible);
+    if (fallbackCommitWithGenerationSignal) {
       return typeof turnsCount === 'number' && Number.isFinite(turnsCount) ? turnsCount : null;
     }
     await delay(100);
