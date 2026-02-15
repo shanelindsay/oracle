@@ -114,6 +114,40 @@ describe('followup command integration', () => {
     }
   }, INTEGRATION_TIMEOUT);
 
+  test('does not infer thread URL from conversationId alone', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-conversation-id-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const meta = await sessionStore.createSession(
+        {
+          prompt: 'Seed browser session with conversation id only',
+          model: 'gpt-5.2-pro',
+          mode: 'browser',
+          browserConfig: {
+            url: 'https://chatgpt.com/g/g-p-abc/project',
+          },
+        },
+        process.cwd(),
+      );
+      await sessionStore.updateSession(meta.id, {
+        browser: {
+          config: { url: 'https://chatgpt.com/g/g-p-abc/project' },
+          runtime: {
+            tabUrl: 'https://chatgpt.com/g/g-p-abc/project',
+            conversationId: '69911260-768c-8397-8163-a32cff69f7f2',
+          },
+        },
+      });
+
+      const stderr = await runCliExpectFailure(['followup', meta.id, '--prompt', 'Continue this thread'], oracleHome);
+      expect(stderr).toMatch(/does not have a recoverable thread URL/i);
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
+
   test('creates a follow-up session when thread URL is recoverable', async () => {
     const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-success-'));
     setOracleHomeDirOverrideForTest(oracleHome);

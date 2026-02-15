@@ -1,139 +1,43 @@
 import type { SessionMetadata } from '../sessionStore.js';
 
-type FollowupTarget = { targetId?: string; url?: string };
-
-export interface ResolveFollowupThreadDeps {
-  listTargets?: (args: { host: string; port: number }) => Promise<FollowupTarget[]>;
-}
-
-export function buildThreadUrlFromBase(baseUrl: string | null | undefined, conversationId: string): string | null {
-  if (!baseUrl || !conversationId) {
+function canonicalThreadUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
     return null;
   }
   try {
-    const parsed = new URL(baseUrl);
+    const parsed = new URL(raw);
     if (parsed.hostname !== 'chatgpt.com') {
       return null;
     }
-    const pathname = parsed.pathname.replace(/\/+$/u, '');
-    if (/\/c\/[0-9a-fA-F-]+$/u.test(pathname)) {
-      return `${parsed.origin}${pathname.replace(/\/c\/[0-9a-fA-F-]+$/u, `/c/${conversationId}`)}`;
+    if (!/\/c\/[0-9a-fA-F-]+/u.test(parsed.pathname)) {
+      return null;
     }
-    if (pathname.endsWith('/project')) {
-      return `${parsed.origin}${pathname.slice(0, -'/project'.length)}/c/${conversationId}`;
-    }
-    if (/^\/g\/[^/]+$/u.test(pathname)) {
-      return `${parsed.origin}${pathname}/c/${conversationId}`;
-    }
-    return `${parsed.origin}/c/${conversationId}`;
+    return `${parsed.origin}${parsed.pathname}`;
   } catch {
     return null;
   }
 }
 
-export function extractProjectToken(url: string | null | undefined): string {
-  if (typeof url !== 'string') {
-    return '';
-  }
-  const match = url.match(/\/g\/([^/]+)/u);
-  return match?.[1] ?? '';
-}
-
-export function normalizeProjectToken(token: string): string {
-  if (typeof token !== 'string') {
-    return '';
-  }
-  const trimmed = token.trim();
-  const stable = trimmed.match(/^(g-p-[a-f0-9]{32})/iu);
-  return stable?.[1] ?? trimmed;
-}
-
-async function defaultListTargets({
-  host,
-  port,
-}: {
-  host: string;
-  port: number;
-}): Promise<FollowupTarget[]> {
-  const CDPModule = await import('chrome-remote-interface');
-  const CDP = CDPModule.default;
-  return (await CDP.List({ host, port })) as FollowupTarget[];
-}
-
 export async function resolveFollowupThreadUrl(
   metadata: SessionMetadata,
-  deps: ResolveFollowupThreadDeps = {},
 ): Promise<string | null> {
   const runtime = metadata.browser?.runtime;
   const browserConfig = metadata.browser?.config ?? metadata.options?.browserConfig;
-  const isThreadUrl = (url: unknown): url is string => typeof url === 'string' && /\/c\/[0-9a-fA-F-]+/u.test(url);
-  const explicitTabUrl = runtime?.tabUrl;
-  if (isThreadUrl(explicitTabUrl)) {
-    return explicitTabUrl;
-  }
-  const configuredThreadUrlCandidates = [
+  const candidates = [
+    runtime?.tabUrl,
     browserConfig?.url,
     browserConfig?.chatgptUrl,
     metadata.options?.browserConfig?.url,
     metadata.options?.browserConfig?.chatgptUrl,
   ];
-  for (const candidate of configuredThreadUrlCandidates) {
-    if (isThreadUrl(candidate)) {
-      return candidate;
+
+  for (const candidate of candidates) {
+    const threadUrl = canonicalThreadUrl(candidate);
+    if (threadUrl) {
+      return threadUrl;
     }
   }
-  const conversationId = typeof runtime?.conversationId === 'string' ? runtime.conversationId.trim() : '';
-  const candidates = [runtime?.tabUrl, browserConfig?.url, browserConfig?.chatgptUrl, metadata.options?.browserConfig?.url];
-  if (conversationId) {
-    for (const candidate of candidates) {
-      const built = buildThreadUrlFromBase(candidate, conversationId);
-      if (built) {
-        return built;
-      }
-    }
-  }
-  if (runtime?.chromePort) {
-    try {
-      const listTargets = deps.listTargets ?? defaultListTargets;
-      const host = runtime.chromeHost ?? '127.0.0.1';
-      const targets = await listTargets({ host, port: runtime.chromePort });
-      const chatTargets = targets.filter(
-        (target): target is { targetId?: string; url: string } =>
-          typeof target?.url === 'string' && target.url.startsWith('https://chatgpt.com/'),
-      );
-      if (runtime.chromeTargetId) {
-        const byId = chatTargets.find(
-          (target) => target.targetId === runtime.chromeTargetId && isThreadUrl(target.url),
-        );
-        if (byId) {
-          return byId.url;
-        }
-      }
-      const projectToken = extractProjectToken(browserConfig?.url) || extractProjectToken(runtime?.tabUrl);
-      if (projectToken) {
-        const normalizedProject = normalizeProjectToken(projectToken);
-        const byProject = chatTargets.find((target) => {
-          if (!isThreadUrl(target.url)) {
-            return false;
-          }
-          const targetToken = extractProjectToken(target.url);
-          if (!targetToken) {
-            return false;
-          }
-          return normalizeProjectToken(targetToken) === normalizedProject;
-        });
-        if (byProject) {
-          return byProject.url;
-        }
-      }
-      if (chatTargets.length === 1 && isThreadUrl(chatTargets[0]?.url)) {
-        return chatTargets[0].url;
-      }
-    } catch {
-      // ignore CDP lookup failures; fall back to conversationId-derived URL
-    }
-  }
-  return conversationId ? `https://chatgpt.com/c/${conversationId}` : null;
+  return null;
 }
 
 export function readCliOptionValue(argv: string[], ...flags: string[]): string | undefined {

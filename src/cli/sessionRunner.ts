@@ -641,7 +641,7 @@ async function autoReattachUntilComplete({
         },
         browser: {
           config: browserConfig,
-          runtime,
+          runtime: result.runtime ?? runtime,
         },
         response: { status: 'completed' },
         error: undefined,

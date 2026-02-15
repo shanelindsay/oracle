@@ -848,6 +848,11 @@ describe('performSessionRun', () => {
     vi.mocked(resumeBrowserSession).mockResolvedValue({
       answerText: 'ok text',
       answerMarkdown: 'ok markdown',
+      runtime: {
+        chromePort: 9222,
+        chromeHost: '127.0.0.1',
+        tabUrl: 'https://chatgpt.com/c/refreshed-thread',
+      },
     });
 
     await performSessionRun({
@@ -871,6 +876,11 @@ describe('performSessionRun', () => {
     expect(finalUpdate).toMatchObject({
       status: 'completed',
       response: { status: 'completed' },
+      browser: {
+        runtime: {
+          tabUrl: 'https://chatgpt.com/c/refreshed-thread',
+        },
+      },
     });
     expect(vi.mocked(sendSessionNotification)).toHaveBeenCalled();
   });

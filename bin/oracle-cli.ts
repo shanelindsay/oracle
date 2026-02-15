@@ -1659,7 +1659,8 @@ async function followupSession(
   const threadUrl = await resolveFollowupThreadUrl(metadata);
   if (!threadUrl || !/\/c\/[0-9a-fA-F-]+/u.test(threadUrl)) {
     console.error(chalk.red(`Session ${sessionId} does not have a recoverable thread URL.`));
-    console.error(chalk.yellow('Tip: run `oracle session <id> --render` to refresh runtime hints, then retry.'));
+    console.error(chalk.yellow('Tip: follow-up requires a stored `.../c/<thread-id>` URL (project URLs are rejected).'));
+    console.error(chalk.yellow('Run `oracle session <id> --render` to refresh metadata, then retry.'));
     process.exitCode = 1;
     return;
   }

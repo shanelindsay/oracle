@@ -44,6 +44,33 @@ export interface ReattachDeps {
 export interface ReattachResult {
   answerText: string;
   answerMarkdown: string;
+  runtime?: BrowserRuntimeMetadata;
+}
+
+async function readCurrentUrl(Runtime: ChromeClient['Runtime']): Promise<string | undefined> {
+  try {
+    const { result } = await Runtime.evaluate({ expression: 'location.href', returnByValue: true });
+    return typeof result?.value === 'string' ? result.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readCurrentTarget(
+  client: ChromeClient,
+): Promise<{ targetId?: string; url?: string }> {
+  try {
+    if (client.Target?.getTargetInfo) {
+      const info = await client.Target.getTargetInfo({});
+      return {
+        targetId: info?.targetInfo?.targetId,
+        url: info?.targetInfo?.url,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {};
 }
 
 export async function resumeBrowserSession(
@@ -134,6 +161,15 @@ export async function resumeBrowserSession(
       'Reattach markdown capture timed out',
     )) ?? recovered.text;
     const aligned = alignPromptEchoMarkdown(recovered.text, markdown, promptEcho, logger);
+    const targetInfo = await readCurrentTarget(client);
+    const currentUrl = (await readCurrentUrl(Runtime)) ?? targetInfo.url ?? runtime.tabUrl;
+    const conversationId = extractConversationIdFromUrl(currentUrl ?? '') ?? runtime.conversationId;
+    const refreshedRuntime: BrowserRuntimeMetadata = {
+      ...runtime,
+      chromeTargetId: targetInfo.targetId ?? runtime.chromeTargetId,
+      tabUrl: currentUrl ?? runtime.tabUrl,
+      conversationId,
+    };
 
     if (client && typeof client.close === 'function') {
       try {
@@ -143,7 +179,11 @@ export async function resumeBrowserSession(
       }
     }
 
-    return { answerText: aligned.answerText, answerMarkdown: aligned.answerMarkdown };
+    return {
+      answerText: aligned.answerText,
+      answerMarkdown: aligned.answerMarkdown,
+      runtime: refreshedRuntime,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     logger(`Existing Chrome reattach failed (${message}); reopening browser to locate the session.`);
@@ -233,6 +273,19 @@ async function resumeBrowserSessionViaNewChrome(
   const recovered = await recoverPromptEcho(Runtime, answer, promptEcho, logger, minTurnIndex, timeoutMs);
   const markdown = (await captureMarkdown(Runtime, recovered.meta, logger)) ?? recovered.text;
   const aligned = alignPromptEchoMarkdown(recovered.text, markdown, promptEcho, logger);
+  const targetInfo = await readCurrentTarget(client);
+  const currentUrl = (await readCurrentUrl(Runtime)) ?? targetInfo.url ?? runtime.tabUrl;
+  const conversationId = extractConversationIdFromUrl(currentUrl ?? '') ?? runtime.conversationId;
+  const refreshedRuntime: BrowserRuntimeMetadata = {
+    chromePid: chrome.pid,
+    chromePort: chrome.port,
+    chromeHost,
+    userDataDir,
+    controllerPid: process.pid,
+    chromeTargetId: targetInfo.targetId ?? runtime.chromeTargetId,
+    tabUrl: currentUrl ?? runtime.tabUrl,
+    conversationId,
+  };
 
   if (client && typeof client.close === 'function') {
     try {
@@ -254,7 +307,11 @@ async function resumeBrowserSessionViaNewChrome(
     }
   }
 
-  return { answerText: aligned.answerText, answerMarkdown: aligned.answerMarkdown };
+  return {
+    answerText: aligned.answerText,
+    answerMarkdown: aligned.answerMarkdown,
+    runtime: refreshedRuntime,
+  };
 }
 
 // biome-ignore lint/style/useNamingConvention: test-only export used in vitest suite

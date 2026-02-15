@@ -187,7 +187,7 @@ export async function attachSession(sessionId: string, options?: AttachSessionOp
         },
         browser: {
           config: metadata.browser?.config,
-          runtime,
+          runtime: result.runtime ?? runtime,
         },
         response: { status: 'completed' },
         error: undefined,
