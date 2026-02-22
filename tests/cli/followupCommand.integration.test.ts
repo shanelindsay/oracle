@@ -195,4 +195,92 @@ describe('followup command integration', () => {
       await rm(oracleHome, { recursive: true, force: true });
     }
   }, INTEGRATION_TIMEOUT);
+
+  test('applies model override to follow-up session metadata and browser target', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-model-override-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const source = await sessionStore.createSession(
+        {
+          prompt: 'Seed browser session',
+          model: 'gpt-5.2-instant',
+          mode: 'browser',
+          browserConfig: {
+            url: 'https://chatgpt.com/g/g-p-abc/c/69911260-768c-8397-8163-a32cff69f7f2',
+            desiredModel: 'GPT-5.2 Instant',
+          },
+        },
+        process.cwd(),
+      );
+
+      const stderr = await runCliExpectFailure(
+        [
+          'followup',
+          source.id,
+          '--prompt',
+          'Continue with model override',
+          '--model',
+          'gpt-5.2-pro',
+          '--slug',
+          'follow-up-model-override',
+          '--no-wait',
+        ],
+        oracleHome,
+      );
+      expect(stderr).not.toMatch(/recoverable thread URL/i);
+
+      const sessions = await sessionStore.listSessions();
+      const created = sessions.find((entry) => entry.id === 'follow-up-model-override');
+      expect(created).toBeDefined();
+      expect(created?.model).toBe('gpt-5.2-pro');
+      expect(created?.options.model).toBe('gpt-5.2-pro');
+      expect(created?.options.models).toEqual(['gpt-5.2-pro']);
+      expect(created?.browser?.config?.desiredModel).toBe('GPT-5.2 Pro');
+      expect(created?.options.browserConfig?.desiredModel).toBe('GPT-5.2 Pro');
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
+
+  test('normalizes follow-up custom slugs with more than five words', async () => {
+    const oracleHome = await mkdtemp(path.join(os.tmpdir(), 'oracle-followup-long-slug-'));
+    setOracleHomeDirOverrideForTest(oracleHome);
+    try {
+      await sessionStore.ensureStorage();
+      const source = await sessionStore.createSession(
+        {
+          prompt: 'Seed browser session',
+          model: 'gpt-5.2-pro',
+          mode: 'browser',
+          browserConfig: {
+            url: 'https://chatgpt.com/g/g-p-abc/c/69911260-768c-8397-8163-a32cff69f7f2',
+          },
+        },
+        process.cwd(),
+      );
+
+      const stderr = await runCliExpectFailure(
+        [
+          'followup',
+          source.id,
+          '--prompt',
+          'Continue with edits',
+          '--slug',
+          'one-two-three-four-five-six',
+          '--no-wait',
+        ],
+        oracleHome,
+      );
+      expect(stderr).not.toMatch(/Custom slug/i);
+
+      const sessions = await sessionStore.listSessions();
+      const created = sessions.find((entry) => entry.id === 'one-two-three-four-five');
+      expect(created).toBeDefined();
+    } finally {
+      setOracleHomeDirOverrideForTest(null);
+      await rm(oracleHome, { recursive: true, force: true });
+    }
+  }, INTEGRATION_TIMEOUT);
 });

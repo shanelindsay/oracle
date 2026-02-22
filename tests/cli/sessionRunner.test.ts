@@ -839,6 +839,53 @@ describe('performSessionRun', () => {
     expect(logLines).toContain('Assistant response timed out; keeping session running for reattach.');
   });
 
+  test('keeps stored thread URL when timeout runtime regresses to project URL', async () => {
+    const storedThreadUrl = 'https://chatgpt.com/g/g-p-abc/c/6991bd85-d9bc-838c-83aa-009479b55873';
+    sessionStoreMock.readSession.mockResolvedValue({
+      ...baseSessionMeta,
+      browser: {
+        runtime: {
+          chromePort: 9222,
+          chromeHost: '127.0.0.1',
+          tabUrl: storedThreadUrl,
+          conversationId: '6991bd85-d9bc-838c-83aa-009479b55873',
+        },
+      },
+    });
+    const automationError = new BrowserAutomationError('assistant timed out', {
+      stage: 'assistant-timeout',
+      runtime: {
+        chromePort: 9222,
+        chromeHost: '127.0.0.1',
+        tabUrl: 'https://chatgpt.com/g/g-p-abc/project',
+      },
+    });
+    vi.mocked(runBrowserSessionExecution).mockRejectedValueOnce(automationError);
+
+    await performSessionRun({
+      sessionMeta: baseSessionMeta,
+      runOptions: baseRunOptions,
+      mode: 'browser',
+      browserConfig: { chromePath: null },
+      cwd: '/tmp',
+      log,
+      write,
+      version: cliVersion,
+    });
+
+    const finalUpdate = sessionStoreMock.updateSession.mock.calls.at(-1)?.[1];
+    expect(finalUpdate).toMatchObject({
+      status: 'running',
+      browser: {
+        runtime: {
+          tabUrl: storedThreadUrl,
+          conversationId: '6991bd85-d9bc-838c-83aa-009479b55873',
+        },
+      },
+      response: { status: 'running', incompleteReason: 'assistant-timeout' },
+    });
+  });
+
   test('auto-reattaches after assistant timeout when configured', async () => {
     const automationError = new BrowserAutomationError('assistant timed out', {
       stage: 'assistant-timeout',
@@ -883,6 +930,67 @@ describe('performSessionRun', () => {
       },
     });
     expect(vi.mocked(sendSessionNotification)).toHaveBeenCalled();
+  });
+
+  test('auto-reattach completion keeps stored thread URL when resumed runtime regresses', async () => {
+    const storedThreadUrl = 'https://chatgpt.com/g/g-p-abc/c/6991bd85-d9bc-838c-83aa-009479b55873';
+    sessionStoreMock.readSession.mockResolvedValue({
+      ...baseSessionMeta,
+      browser: {
+        runtime: {
+          chromePort: 9222,
+          chromeHost: '127.0.0.1',
+          tabUrl: storedThreadUrl,
+          conversationId: '6991bd85-d9bc-838c-83aa-009479b55873',
+        },
+      },
+    });
+    const automationError = new BrowserAutomationError('assistant timed out', {
+      stage: 'assistant-timeout',
+      runtime: {
+        chromePort: 9222,
+        chromeHost: '127.0.0.1',
+        tabUrl: 'https://chatgpt.com/g/g-p-abc/project',
+      },
+    });
+    vi.mocked(runBrowserSessionExecution).mockRejectedValueOnce(automationError);
+    vi.mocked(resumeBrowserSession).mockResolvedValue({
+      answerText: 'ok text',
+      answerMarkdown: 'ok markdown',
+      runtime: {
+        chromePort: 9222,
+        chromeHost: '127.0.0.1',
+        tabUrl: 'https://chatgpt.com/g/g-p-abc/project',
+      },
+    });
+
+    await performSessionRun({
+      sessionMeta: baseSessionMeta,
+      runOptions: baseRunOptions,
+      mode: 'browser',
+      browserConfig: {
+        chromePath: null,
+        autoReattachDelayMs: 0,
+        autoReattachIntervalMs: 1000,
+        autoReattachTimeoutMs: 1000,
+      },
+      cwd: '/tmp',
+      log,
+      write,
+      version: cliVersion,
+    });
+
+    const finalUpdate = sessionStoreMock.updateSession.mock.calls.at(-1)?.[1];
+    expect(finalUpdate).toMatchObject({
+      status: 'completed',
+      browser: {
+        runtime: {
+          tabUrl: storedThreadUrl,
+          conversationId: '6991bd85-d9bc-838c-83aa-009479b55873',
+        },
+      },
+      response: { status: 'completed' },
+    });
   });
 
   test('auto-reattach stops after a hard cap when it cannot capture an answer', async () => {

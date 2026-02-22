@@ -46,6 +46,54 @@ import { formatElapsed } from '../oracle/format.js';
 const isTty = process.stdout.isTTY;
 const dim = (text: string): string => (isTty ? kleur.dim(text) : text);
 
+function isThreadUrl(url: string | undefined): boolean {
+  return typeof url === 'string' && /\/c\/[0-9a-fA-F-]+/u.test(url);
+}
+
+function extractConversationId(url: string | undefined): string | undefined {
+  if (!url) {
+    return undefined;
+  }
+  const match = url.match(/\/c\/([0-9a-fA-F-]+)/u);
+  return match?.[1];
+}
+
+function mergeRuntimeMetadata(
+  stored: BrowserRuntimeMetadata | undefined,
+  incoming: BrowserRuntimeMetadata | undefined,
+): BrowserRuntimeMetadata | undefined {
+  if (!stored && !incoming) {
+    return undefined;
+  }
+  const merged: BrowserRuntimeMetadata = {
+    ...(stored ?? {}),
+    ...(incoming ?? {}),
+  };
+  const incomingThread = isThreadUrl(incoming?.tabUrl) ? incoming?.tabUrl : undefined;
+  const storedThread = isThreadUrl(stored?.tabUrl) ? stored?.tabUrl : undefined;
+  const chosenTabUrl = incomingThread ?? storedThread ?? incoming?.tabUrl ?? stored?.tabUrl;
+  if (chosenTabUrl) {
+    merged.tabUrl = chosenTabUrl;
+  }
+  const chosenConversationId =
+    incoming?.conversationId ??
+    extractConversationId(chosenTabUrl) ??
+    stored?.conversationId;
+  if (chosenConversationId) {
+    merged.conversationId = chosenConversationId;
+  }
+  return merged;
+}
+
+async function readStoredRuntime(sessionId: string): Promise<BrowserRuntimeMetadata | undefined> {
+  try {
+    const latest = await sessionStore.readSession(sessionId);
+    return latest?.browser?.runtime;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface SessionRunParams {
   sessionMeta: SessionMetadata;
   runOptions: RunOracleOptions;
@@ -100,9 +148,11 @@ export async function performSessionRun({
       const runnerDeps = {
         ...browserDeps,
         persistRuntimeHint: async (runtime: BrowserRuntimeMetadata) => {
+          const storedRuntime = await readStoredRuntime(sessionMeta.id);
+          const mergedRuntime = mergeRuntimeMetadata(storedRuntime, runtime);
           await sessionStore.updateSession(sessionMeta.id, {
             status: 'running',
-            browser: { config: browserConfig, runtime },
+            browser: { config: browserConfig, runtime: mergedRuntime },
           });
         },
       };
@@ -121,7 +171,7 @@ export async function performSessionRun({
         elapsedMs: result.elapsedMs,
         browser: {
           config: browserConfig,
-          runtime: result.runtime,
+          runtime: mergeRuntimeMetadata(await readStoredRuntime(sessionMeta.id), result.runtime),
         },
         response: undefined,
         transport: undefined,
@@ -405,6 +455,7 @@ export async function performSessionRun({
       userError?.category === 'browser-automation' && (userError.details as { stage?: string } | undefined)?.stage === 'assistant-timeout';
     if (connectionLost && mode === 'browser') {
       const runtime = (userError.details as { runtime?: BrowserRuntimeMetadata } | undefined)?.runtime;
+      const mergedRuntime = mergeRuntimeMetadata(await readStoredRuntime(sessionMeta.id), runtime);
       log(dim('Chrome disconnected before completion; keeping session running for reattach.'));
       if (modelForStatus) {
         await sessionStore.updateModelRun(sessionMeta.id, modelForStatus, {
@@ -418,7 +469,7 @@ export async function performSessionRun({
         mode,
         browser: {
           config: browserConfig,
-          runtime: runtime ?? sessionMeta.browser?.runtime,
+          runtime: mergedRuntime,
         },
         response: { status: 'running', incompleteReason: 'chrome-disconnected' },
       });
@@ -426,6 +477,7 @@ export async function performSessionRun({
     }
     if (assistantTimeout && mode === 'browser') {
       const runtime = (userError.details as { runtime?: BrowserRuntimeMetadata } | undefined)?.runtime;
+      const mergedRuntime = mergeRuntimeMetadata(await readStoredRuntime(sessionMeta.id), runtime);
       log(dim('Assistant response timed out; keeping session running for reattach.'));
       if (modelForStatus) {
         await sessionStore.updateModelRun(sessionMeta.id, modelForStatus, {
@@ -439,13 +491,13 @@ export async function performSessionRun({
         mode,
         browser: {
           config: browserConfig,
-          runtime: runtime ?? sessionMeta.browser?.runtime,
+          runtime: mergedRuntime,
         },
         response: { status: 'running', incompleteReason: 'assistant-timeout' },
       });
       const autoReattachIntervalMs = browserConfig?.autoReattachIntervalMs ?? 0;
       if (autoReattachIntervalMs > 0) {
-        const autoRuntime = runtime ?? sessionMeta.browser?.runtime;
+        const autoRuntime = mergedRuntime;
         const success = await autoReattachUntilComplete({
           sessionMeta,
           runtime: autoRuntime ?? undefined,
@@ -641,7 +693,7 @@ async function autoReattachUntilComplete({
         },
         browser: {
           config: browserConfig,
-          runtime: result.runtime ?? runtime,
+          runtime: mergeRuntimeMetadata(await readStoredRuntime(sessionMeta.id), result.runtime ?? runtime),
         },
         response: { status: 'completed' },
         error: undefined,

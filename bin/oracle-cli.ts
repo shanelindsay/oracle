@@ -1671,6 +1671,7 @@ async function followupSession(
   runOptions.search = undefined;
   runOptions.slug = options.slug ?? undefined;
   runOptions.model = options.model ?? runOptions.model;
+  runOptions.models = [runOptions.model];
   runOptions.effectiveModelId = resolveEffectiveModelIdForRun(runOptions.model, runOptions.effectiveModelId);
   const cwd = metadata.cwd ?? process.cwd();
   if (options.writeOutput) {
@@ -1682,6 +1683,7 @@ async function followupSession(
     ...(getBrowserConfigFromMetadata(metadata) ?? {}),
     url: threadUrl,
     chatgptUrl: threadUrl,
+    desiredModel: resolveBrowserModelLabel(undefined, runOptions.model),
   };
   const userConfig = (await loadUserConfig()).config;
   let waitPreference = resolveRestartWaitPreference({

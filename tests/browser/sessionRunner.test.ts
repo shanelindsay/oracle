@@ -62,6 +62,52 @@ describe('runBrowserSessionExecution', () => {
     expect(log).toHaveBeenCalled();
   });
 
+  test('preserves thread metadata from browser result runtime', async () => {
+    const log = vi.fn();
+    const executeBrowser = vi.fn(async () => ({
+      answerText: 'ok',
+      answerMarkdown: 'ok',
+      tookMs: 1000,
+      answerTokens: 12,
+      answerChars: 20,
+      chromePort: 9999,
+      chromeHost: '127.0.0.1',
+      chromeTargetId: 'target-123',
+      tabUrl: 'https://chatgpt.com/g/g-p-abc/c/6991bd85-d9bc-838c-83aa-009479b55873',
+    }));
+
+    const result = await runBrowserSessionExecution(
+      {
+        runOptions: baseRunOptions,
+        browserConfig: baseConfig,
+        cwd: '/repo',
+        log,
+      },
+      {
+        assemblePrompt: async () => ({
+          markdown: 'prompt',
+          composerText: 'prompt',
+          estimatedInputTokens: 42,
+          attachments: [],
+          inlineFileCount: 0,
+          tokenEstimateIncludesInlineFiles: false,
+          attachmentsPolicy: 'auto',
+          attachmentMode: 'inline',
+          fallback: null,
+        }),
+        executeBrowser,
+      },
+    );
+
+    expect(result.runtime).toMatchObject({
+      chromePort: 9999,
+      chromeHost: '127.0.0.1',
+      chromeTargetId: 'target-123',
+      tabUrl: 'https://chatgpt.com/g/g-p-abc/c/6991bd85-d9bc-838c-83aa-009479b55873',
+      conversationId: '6991bd85-d9bc-838c-83aa-009479b55873',
+    });
+  });
+
   test('suppresses automation noise when not verbose', async () => {
     const log = vi.fn();
     const noisyLogger = vi.fn();

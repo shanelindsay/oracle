@@ -46,10 +46,14 @@ export function readCliOptionValue(argv: string[], ...flags: string[]): string |
     for (const flag of flags) {
       if (token === flag) {
         const next = argv[i + 1];
-        return typeof next === 'string' ? next : undefined;
+        if (typeof next !== 'string' || next.startsWith('-')) {
+          return undefined;
+        }
+        return next;
       }
       if (token.startsWith(`${flag}=`)) {
-        return token.slice(flag.length + 1);
+        const value = token.slice(flag.length + 1);
+        return value.length > 0 ? value : undefined;
       }
     }
   }

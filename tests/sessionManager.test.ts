@@ -53,6 +53,7 @@ describe('session identifiers', () => {
     const id = sessionModule.createSessionId('ignored', 'Launch plan QA sync ready??');
     expect(id).toBe('launch-plan-qa-sync-ready');
     expect(() => sessionModule.createSessionId('ignored', 'only two')).toThrow(/Custom slug/i);
+    expect(sessionModule.createSessionId('ignored', 'one two three four five six')).toBe('one-two-three-four-five');
   });
 
   test('createSessionId truncates overly long words to keep slugs readable', () => {

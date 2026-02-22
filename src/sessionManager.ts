@@ -230,17 +230,17 @@ function slugify(text: string | undefined, maxWords = MAX_SLUG_WORDS): string {
   return trimmed.length > 0 ? trimmed.join('-') : DEFAULT_SLUG;
 }
 
-function countSlugWords(slug: string): number {
-  return slug.split('-').filter(Boolean).length;
-}
-
 function normalizeCustomSlug(candidate: string): string {
-  const slug = slugify(candidate, MAX_SLUG_WORDS);
-  const wordCount = countSlugWords(slug);
-  if (wordCount < MIN_CUSTOM_SLUG_WORDS || wordCount > MAX_SLUG_WORDS) {
-    throw new Error(`Custom slug must include between ${MIN_CUSTOM_SLUG_WORDS} and ${MAX_SLUG_WORDS} words.`);
+  const normalized = candidate.toLowerCase();
+  const words = normalized.match(/[a-z0-9]+/g) ?? [];
+  const wordCount = words.length;
+  if (wordCount < MIN_CUSTOM_SLUG_WORDS) {
+    throw new Error(`Custom slug must include at least ${MIN_CUSTOM_SLUG_WORDS} words.`);
   }
-  return slug;
+  return words
+    .slice(0, MAX_SLUG_WORDS)
+    .map((word) => word.slice(0, MAX_SLUG_WORD_LENGTH))
+    .join('-');
 }
 
 export function createSessionId(prompt: string, customSlug?: string): string {

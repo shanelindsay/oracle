@@ -21,6 +21,14 @@ export interface BrowserExecutionResult {
   answerText: string;
 }
 
+function extractConversationIdFromUrl(url: string | undefined): string | undefined {
+  if (!url) {
+    return undefined;
+  }
+  const match = url.match(/\/c\/([a-zA-Z0-9-]+)/u);
+  return match?.[1];
+}
+
 interface RunBrowserSessionArgs {
   runOptions: RunOracleOptions;
   browserConfig: BrowserSessionConfig;
@@ -150,6 +158,9 @@ export async function runBrowserSessionExecution(
       chromePort: browserResult.chromePort,
       chromeHost: browserResult.chromeHost,
       userDataDir: browserResult.userDataDir,
+      chromeTargetId: browserResult.chromeTargetId,
+      tabUrl: browserResult.tabUrl,
+      conversationId: extractConversationIdFromUrl(browserResult.tabUrl),
       controllerPid: browserResult.controllerPid ?? process.pid,
     },
     answerText,

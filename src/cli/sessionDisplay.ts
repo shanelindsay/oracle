@@ -4,6 +4,7 @@ import type {
   SessionMetadata,
   SessionTransportMetadata,
   SessionUserErrorMetadata,
+  BrowserRuntimeMetadata,
 } from '../sessionStore.js';
 import type { OracleResponseMetadata } from '../oracle.js';
 import { renderMarkdownAnsi } from './markdownRenderer.js';
@@ -18,6 +19,41 @@ import { formatSessionTableHeader, formatSessionTableRow, resolveSessionCost } f
 const isTty = (): boolean => Boolean(process.stdout.isTTY);
 const dim = (text: string): string => (isTty() ? kleur.dim(text) : text);
 export const MAX_RENDER_BYTES = 200_000;
+
+function isThreadUrl(url: string | undefined): boolean {
+  return typeof url === 'string' && /\/c\/[0-9a-fA-F-]+/u.test(url);
+}
+
+function extractConversationId(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const match = url.match(/\/c\/([0-9a-fA-F-]+)/u);
+  return match?.[1];
+}
+
+function mergeRuntimeMetadata(
+  stored: BrowserRuntimeMetadata | undefined,
+  incoming: BrowserRuntimeMetadata | undefined,
+): BrowserRuntimeMetadata | undefined {
+  if (!stored && !incoming) return undefined;
+  const merged: BrowserRuntimeMetadata = {
+    ...(stored ?? {}),
+    ...(incoming ?? {}),
+  };
+  const incomingThread = isThreadUrl(incoming?.tabUrl) ? incoming?.tabUrl : undefined;
+  const storedThread = isThreadUrl(stored?.tabUrl) ? stored?.tabUrl : undefined;
+  const chosenTabUrl = incomingThread ?? storedThread ?? incoming?.tabUrl ?? stored?.tabUrl;
+  if (chosenTabUrl) {
+    merged.tabUrl = chosenTabUrl;
+  }
+  const chosenConversationId =
+    incoming?.conversationId ??
+    extractConversationId(chosenTabUrl) ??
+    stored?.conversationId;
+  if (chosenConversationId) {
+    merged.conversationId = chosenConversationId;
+  }
+  return merged;
+}
 
 function isProcessAlive(pid?: number): boolean {
   if (!pid) return false;
@@ -187,7 +223,7 @@ export async function attachSession(sessionId: string, options?: AttachSessionOp
         },
         browser: {
           config: metadata.browser?.config,
-          runtime: result.runtime ?? runtime,
+          runtime: mergeRuntimeMetadata(runtime, result.runtime),
         },
         response: { status: 'completed' },
         error: undefined,

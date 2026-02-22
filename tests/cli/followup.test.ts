@@ -19,6 +19,13 @@ describe('followup helpers', () => {
     expect(readCliOptionValue(argv, '--model', '-m')).toBe('gpt-5.2-pro');
   });
 
+  test('readCliOptionValue ignores missing values in split/equals forms', () => {
+    const splitMissing = ['followup', 'slug', '--model', '--wait'];
+    const equalsMissing = ['followup', 'slug', '--model='];
+    expect(readCliOptionValue(splitMissing, '--model', '-m')).toBeUndefined();
+    expect(readCliOptionValue(equalsMissing, '--model', '-m')).toBeUndefined();
+  });
+
   test('resolveFollowupThreadUrl prefers runtime thread URL', async () => {
     const metadata = makeMeta({
       browser: {
