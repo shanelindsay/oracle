@@ -1,11 +1,11 @@
-import type CDP from 'chrome-remote-interface';
-import type Protocol from 'devtools-protocol';
-import type { BrowserRuntimeMetadata } from '../sessionStore.js';
-import type { ThinkingTimeLevel } from '../oracle/types.js';
+import type CDP from "chrome-remote-interface";
+import type Protocol from "devtools-protocol";
+import type { BrowserRuntimeMetadata } from "../sessionStore.js";
+import type { ThinkingTimeLevel } from "../oracle/types.js";
 
 export type ChromeClient = Awaited<ReturnType<typeof CDP>>;
 export type CookieParam = Protocol.Network.CookieParam;
-export type BrowserModelStrategy = 'select' | 'current' | 'ignore';
+export type BrowserModelStrategy = "select" | "current" | "ignore";
 
 export type BrowserLogger = ((message: string) => void) & {
   verbose?: boolean;
@@ -22,6 +22,7 @@ export interface BrowserAutomationConfig {
   chromeProfile?: string | null;
   chromePath?: string | null;
   chromeCookiePath?: string | null;
+  attachRunning?: boolean;
   url?: string;
   chatgptUrl?: string | null;
   timeoutMs?: number;
@@ -54,6 +55,8 @@ export interface BrowserAutomationConfig {
   debug?: boolean;
   allowCookieErrors?: boolean;
   remoteChrome?: { host: string; port: number } | null;
+  remoteChromeBrowserWSEndpoint?: string | null;
+  remoteChromeProfileRoot?: string | null;
   manualLogin?: boolean;
   manualLoginProfileDir?: string | null;
   manualLoginCookieSync?: boolean;
@@ -84,9 +87,12 @@ export interface BrowserRunResult {
   tookMs: number;
   answerTokens: number;
   answerChars: number;
+  browserTransport?: "cdp";
   chromePid?: number;
   chromePort?: number;
   chromeHost?: string;
+  chromeBrowserWSEndpoint?: string;
+  chromeProfileRoot?: string;
   userDataDir?: string;
   chromeTargetId?: string;
   tabUrl?: string;
@@ -96,18 +102,29 @@ export interface BrowserRunResult {
 export type ResolvedBrowserConfig = Required<
   Omit<
     BrowserAutomationConfig,
-    'chromeProfile' | 'chromePath' | 'chromeCookiePath' | 'desiredModel' | 'remoteChrome' | 'thinkingTime' | 'modelStrategy'
+    | "chromeProfile"
+    | "chromePath"
+    | "chromeCookiePath"
+    | "desiredModel"
+    | "remoteChrome"
+    | "remoteChromeBrowserWSEndpoint"
+    | "remoteChromeProfileRoot"
+    | "thinkingTime"
+    | "modelStrategy"
   >
 > & {
   chromeProfile?: string | null;
   chromePath?: string | null;
   chromeCookiePath?: string | null;
+  attachRunning?: boolean;
   desiredModel?: string | null;
   modelStrategy?: BrowserModelStrategy;
   thinkingTime?: ThinkingTimeLevel;
   debugPort?: number | null;
   inlineCookiesSource?: string | null;
   remoteChrome?: { host: string; port: number } | null;
+  remoteChromeBrowserWSEndpoint?: string | null;
+  remoteChromeProfileRoot?: string | null;
   manualLogin?: boolean;
   manualLoginProfileDir?: string | null;
   manualLoginCookieSync?: boolean;

@@ -1,17 +1,18 @@
-import type { ChromeClient, BrowserLogger, BrowserModelStrategy } from '../types.js';
+import type { ChromeClient, BrowserLogger, BrowserModelStrategy } from "../types.js";
 import {
+  COMPOSER_MODEL_SIGNAL_SELECTOR,
   MENU_CONTAINER_SELECTOR,
   MENU_ITEM_SELECTOR,
   MODEL_BUTTON_SELECTOR,
-} from '../constants.js';
-import { logDomFailure } from '../domDebug.js';
-import { buildClickDispatcher } from './domEvents.js';
+} from "../constants.js";
+import { logDomFailure } from "../domDebug.js";
+import { buildClickDispatcher } from "./domEvents.js";
 
 export async function ensureModelSelection(
-  Runtime: ChromeClient['Runtime'],
+  Runtime: ChromeClient["Runtime"],
   desiredModel: string,
   logger: BrowserLogger,
-  strategy: BrowserModelStrategy = 'select',
+  strategy: BrowserModelStrategy = "select",
 ) {
   const outcome = await Runtime.evaluate({
     expression: buildModelSelectionExpression(desiredModel, strategy),
@@ -20,35 +21,40 @@ export async function ensureModelSelection(
   });
 
   const result = outcome.result?.value as
-    | { status: 'already-selected'; label?: string | null }
-    | { status: 'switched'; label?: string | null }
-    | { status: 'switched-best-effort'; label?: string | null }
-    | { status: 'option-not-found'; hint?: { temporaryChat?: boolean; availableOptions?: string[] } }
-    | { status: 'button-missing' }
+    | { status: "already-selected"; label?: string | null }
+    | { status: "switched"; label?: string | null }
+    | { status: "switched-best-effort"; label?: string | null }
+    | {
+        status: "option-not-found";
+        hint?: { temporaryChat?: boolean; availableOptions?: string[] };
+      }
+    | { status: "button-missing" }
     | undefined;
 
   switch (result?.status) {
-    case 'already-selected':
-    case 'switched':
-    case 'switched-best-effort': {
+    case "already-selected":
+    case "switched":
+    case "switched-best-effort": {
       const label = result.label ?? desiredModel;
       logger(`Model picker: ${label}`);
       return;
     }
-    case 'option-not-found': {
-      await logDomFailure(Runtime, logger, 'model-switcher-option');
+    case "option-not-found": {
+      await logDomFailure(Runtime, logger, "model-switcher-option");
       const isTemporary = result.hint?.temporaryChat ?? false;
       const available = (result.hint?.availableOptions ?? []).filter(Boolean);
-      const availableHint = available.length > 0 ? ` Available: ${available.join(', ')}.` : '';
+      const availableHint = available.length > 0 ? ` Available: ${available.join(", ")}.` : "";
       const tempHint =
         isTemporary && /\bpro\b/i.test(desiredModel)
           ? ' You are in Temporary Chat mode; Pro models are not available there. Remove "temporary-chat=true" from --chatgpt-url or use a non-Pro model (e.g. gpt-5.2).'
-          : '';
-      throw new Error(`Unable to find model option matching "${desiredModel}" in the model switcher.${availableHint}${tempHint}`);
+          : "";
+      throw new Error(
+        `Unable to find model option matching "${desiredModel}" in the model switcher.${availableHint}${tempHint}`,
+      );
     }
     default: {
-      await logDomFailure(Runtime, logger, 'model-switcher-button');
-      throw new Error('Unable to locate the ChatGPT model selector button.');
+      await logDomFailure(Runtime, logger, "model-switcher-button");
+      throw new Error("Unable to locate the ChatGPT model selector button.");
     }
   }
 }
@@ -57,25 +63,38 @@ export async function ensureModelSelection(
  * Builds the DOM expression that runs inside the ChatGPT tab to select a model.
  * The string is evaluated inside Chrome, so keep it self-contained and well-commented.
  */
-function buildModelSelectionExpression(targetModel: string, strategy: BrowserModelStrategy): string {
+function buildModelSelectionExpression(
+  targetModel: string,
+  strategy: BrowserModelStrategy,
+): string {
   const matchers = buildModelMatchersLiteral(targetModel);
+  const composerSignalMatchers = buildComposerSignalMatchers(targetModel);
   const labelLiteral = JSON.stringify(matchers.labelTokens);
   const idLiteral = JSON.stringify(matchers.testIdTokens);
   const primaryLabelLiteral = JSON.stringify(targetModel);
   const strategyLiteral = JSON.stringify(strategy);
+  const composerSignalSelectorLiteral = JSON.stringify(COMPOSER_MODEL_SIGNAL_SELECTOR);
+  const composerIncludesLiteral = JSON.stringify(composerSignalMatchers.includesAny);
+  const composerExcludesLiteral = JSON.stringify(composerSignalMatchers.excludesAny);
+  const composerAllowBlankLiteral = JSON.stringify(composerSignalMatchers.allowBlank);
   const menuContainerLiteral = JSON.stringify(MENU_CONTAINER_SELECTOR);
   const menuItemLiteral = JSON.stringify(MENU_ITEM_SELECTOR);
   return `(() => {
     ${buildClickDispatcher()}
     // Capture the selectors and matcher literals up front so the browser expression stays pure.
     const BUTTON_SELECTOR = '${MODEL_BUTTON_SELECTOR}';
+    const COMPOSER_MODEL_SIGNAL_SELECTOR = ${composerSignalSelectorLiteral};
     const LABEL_TOKENS = ${labelLiteral};
     const TEST_IDS = ${idLiteral};
     const PRIMARY_LABEL = ${primaryLabelLiteral};
     const MODEL_STRATEGY = ${strategyLiteral};
+    const COMPOSER_SIGNAL_INCLUDES = ${composerIncludesLiteral};
+    const COMPOSER_SIGNAL_EXCLUDES = ${composerExcludesLiteral};
+    const COMPOSER_SIGNAL_ALLOW_BLANK = ${composerAllowBlankLiteral};
     const INITIAL_WAIT_MS = 150;
     const REOPEN_INTERVAL_MS = 400;
     const MAX_WAIT_MS = 20000;
+    const SETTLE_WAIT_MS = 1500;
     const normalizeText = (value) => {
       if (!value) {
         return '';
@@ -92,13 +111,15 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
       .map((token) => normalizeText(token))
       .filter(Boolean);
     const targetWords = normalizedTarget.split(' ').filter(Boolean);
-    const desiredVersion = normalizedTarget.includes('5 2')
-      ? '5-2'
-      : normalizedTarget.includes('5 1')
-        ? '5-1'
-        : normalizedTarget.includes('5 0')
-          ? '5-0'
-          : null;
+    const desiredVersion = normalizedTarget.includes('5 4')
+      ? '5-4'
+      : normalizedTarget.includes('5 2')
+        ? '5-2'
+        : normalizedTarget.includes('5 1')
+          ? '5-1'
+          : normalizedTarget.includes('5 0')
+            ? '5-0'
+            : null;
     const wantsPro = normalizedTarget.includes(' pro') || normalizedTarget.endsWith(' pro') || normalizedTokens.includes('pro');
     const wantsInstant = normalizedTarget.includes('instant');
     const wantsThinking = normalizedTarget.includes('thinking');
@@ -108,14 +129,39 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
       return { status: 'button-missing' };
     }
 
+    const closeMenu = () => {
+      try {
+        if (dispatchClickSequence(button)) {
+          lastPointerClick = performance.now();
+          return;
+        }
+      } catch {}
+      try {
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            which: 27,
+            bubbles: true,
+          }),
+        );
+      } catch {}
+    };
+
     const getButtonLabel = () => (button.textContent ?? '').trim();
+    const getComposerModelLabel = () =>
+      (document.querySelector(COMPOSER_MODEL_SIGNAL_SELECTOR)?.textContent ?? '').trim();
+    const readComposerModelSignal = () => normalizeText(getComposerModelLabel());
+    const getResolvedLabel = (fallback) => getComposerModelLabel() || getButtonLabel() || fallback;
     if (MODEL_STRATEGY === 'current') {
-      return { status: 'already-selected', label: getButtonLabel() };
+      return { status: 'already-selected', label: getResolvedLabel(PRIMARY_LABEL) };
     }
     const buttonMatchesTarget = () => {
       const normalizedLabel = normalizeText(getButtonLabel());
       if (!normalizedLabel) return false;
       if (desiredVersion) {
+        if (desiredVersion === '5-4' && !normalizedLabel.includes('5 4')) return false;
         if (desiredVersion === '5-2' && !normalizedLabel.includes('5 2')) return false;
         if (desiredVersion === '5-1' && !normalizedLabel.includes('5 1')) return false;
         if (desiredVersion === '5-0' && !normalizedLabel.includes('5 0')) return false;
@@ -129,9 +175,47 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
       if (!wantsThinking && normalizedLabel.includes('thinking')) return false;
       return true;
     };
+    const buttonHasGenericLabel = () => {
+      const normalizedLabel = normalizeText(getButtonLabel());
+      return !normalizedLabel || normalizedLabel === 'chatgpt';
+    };
+    const composerSignalMatchesTarget = () => {
+      const signal = readComposerModelSignal();
+      if (!signal) {
+        return COMPOSER_SIGNAL_ALLOW_BLANK;
+      }
+      if (COMPOSER_SIGNAL_EXCLUDES.some((token) => token && signal.includes(token))) {
+        return false;
+      }
+      if (COMPOSER_SIGNAL_INCLUDES.length === 0) {
+        return true;
+      }
+      return COMPOSER_SIGNAL_INCLUDES.some((token) => token && signal.includes(token));
+    };
+    const activeSelectionMatchesTarget = () => {
+      if (buttonMatchesTarget()) {
+        return true;
+      }
+      if (!buttonHasGenericLabel()) {
+        return false;
+      }
+      return composerSignalMatchesTarget();
+    };
+    const selectionStateChanged = (previousButtonLabel, previousComposerSignal) => {
+      const currentButtonLabel = normalizeText(getButtonLabel());
+      const currentComposerSignal = readComposerModelSignal();
+      if (
+        currentButtonLabel &&
+        currentButtonLabel !== previousButtonLabel &&
+        !buttonHasGenericLabel()
+      ) {
+        return true;
+      }
+      return currentComposerSignal !== previousComposerSignal;
+    };
 
-    if (buttonMatchesTarget()) {
-      return { status: 'already-selected', label: getButtonLabel() };
+    if (activeSelectionMatchesTarget()) {
+      return { status: 'already-selected', label: getResolvedLabel(PRIMARY_LABEL) };
     }
 
     let lastPointerClick = 0;
@@ -158,7 +242,11 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
       if (dataSelected === 'true' || selectedStates.includes(dataState)) {
         return true;
       }
-      if (node.querySelector('[data-testid*="check"], [role="img"][data-icon="check"], svg[data-icon="check"]')) {
+      if (
+        node.querySelector(
+          '[data-testid*="check"], [role="img"][data-icon="check"], svg[data-icon="check"], .trailing svg',
+        )
+      ) {
         return true;
       }
       return false;
@@ -180,6 +268,12 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
             normalizedTestId.includes('gpt-5-2') ||
             normalizedTestId.includes('gpt-5.2') ||
             normalizedTestId.includes('gpt52');
+          const has54 =
+            normalizedTestId.includes('5-4') ||
+            normalizedTestId.includes('5.4') ||
+            normalizedTestId.includes('gpt-5-4') ||
+            normalizedTestId.includes('gpt-5.4') ||
+            normalizedTestId.includes('gpt54');
           const has51 =
             normalizedTestId.includes('5-1') ||
             normalizedTestId.includes('5.1') ||
@@ -192,9 +286,14 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
             normalizedTestId.includes('gpt-5-0') ||
             normalizedTestId.includes('gpt-5.0') ||
             normalizedTestId.includes('gpt50');
-          const candidateVersion = has52 ? '5-2' : has51 ? '5-1' : has50 ? '5-0' : null;
+          const candidateVersion = has54 ? '5-4' : has52 ? '5-2' : has51 ? '5-1' : has50 ? '5-0' : null;
+          const isInternalThinkingAlias =
+            wantsThinking &&
+            desiredVersion === '5-4' &&
+            candidateVersion === '5-2' &&
+            normalizedTestId.includes('thinking');
           // If a candidate advertises a different version, ignore it entirely.
-          if (candidateVersion && candidateVersion !== desiredVersion) {
+          if (candidateVersion && candidateVersion !== desiredVersion && !isInternalThinkingAlias) {
             return 0;
           }
           // When targeting an explicit version, avoid selecting submenu wrappers that can contain legacy models.
@@ -293,6 +392,24 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
       }
       return bestMatch;
     };
+    const waitForTargetSelection = (previousButtonLabel, previousComposerSignal) => new Promise((resolve) => {
+      const waitStart = performance.now();
+      const check = () => {
+        if (
+          activeSelectionMatchesTarget() ||
+          selectionStateChanged(previousButtonLabel, previousComposerSignal)
+        ) {
+          resolve(true);
+          return;
+        }
+        if (performance.now() - waitStart > SETTLE_WAIT_MS) {
+          resolve(false);
+          return;
+        }
+        setTimeout(check, 100);
+      };
+      check();
+    });
 
     return new Promise((resolve) => {
       const start = performance.now();
@@ -337,10 +454,13 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
         ensureMenuOpen();
         const match = findBestOption();
         if (match) {
-          if (optionIsSelected(match.node)) {
-            resolve({ status: 'already-selected', label: getButtonLabel() || match.label });
+          if (optionIsSelected(match.node) || activeSelectionMatchesTarget()) {
+            closeMenu();
+            resolve({ status: 'already-selected', label: getResolvedLabel(match.label) });
             return;
           }
+          const previousButtonLabel = normalizeText(getButtonLabel());
+          const previousComposerSignal = readComposerModelSignal();
           dispatchClickSequence(match.node);
           // Submenus (e.g. "Legacy models") need a second pass to pick the actual model option.
           // Keep scanning once the submenu opens instead of treating the submenu click as a final switch.
@@ -349,14 +469,15 @@ function buildModelSelectionExpression(targetModel: string, strategy: BrowserMod
             setTimeout(attempt, REOPEN_INTERVAL_MS / 2);
             return;
           }
-          // Wait for the top bar label to reflect the requested model; otherwise keep scanning.
-          setTimeout(() => {
-            if (buttonMatchesTarget()) {
-              resolve({ status: 'switched', label: getButtonLabel() || match.label });
+          // Wait for the selected model signal to settle before reopening the picker.
+          waitForTargetSelection(previousButtonLabel, previousComposerSignal).then((selectionSettled) => {
+            if (selectionSettled) {
+              closeMenu();
+              resolve({ status: 'switched', label: getResolvedLabel(match.label) });
               return;
             }
             attempt();
-          }, Math.max(120, INITIAL_WAIT_MS));
+          });
           return;
         }
         if (performance.now() - start > MAX_WAIT_MS) {
@@ -377,7 +498,40 @@ export function buildModelMatchersLiteralForTest(targetModel: string) {
   return buildModelMatchersLiteral(targetModel);
 }
 
-function buildModelMatchersLiteral(targetModel: string): { labelTokens: string[]; testIdTokens: string[] } {
+type ComposerSignalMatchers = {
+  includesAny: string[];
+  excludesAny: string[];
+  allowBlank: boolean;
+};
+
+function buildComposerSignalMatchers(targetModel: string): ComposerSignalMatchers {
+  const normalized = targetModel
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (normalized.includes("pro")) {
+    return { includesAny: ["pro"], excludesAny: ["thinking"], allowBlank: false };
+  }
+  if (normalized.includes("thinking")) {
+    return { includesAny: ["thinking"], excludesAny: ["pro"], allowBlank: false };
+  }
+  if (normalized.includes("instant")) {
+    return { includesAny: [], excludesAny: ["thinking", "pro"], allowBlank: true };
+  }
+  return { includesAny: [], excludesAny: ["thinking", "pro"], allowBlank: true };
+}
+
+export function buildComposerSignalMatchersForTest(targetModel: string): ComposerSignalMatchers {
+  return buildComposerSignalMatchers(targetModel);
+}
+
+function buildModelMatchersLiteral(targetModel: string): {
+  labelTokens: string[];
+  testIdTokens: string[];
+} {
   const base = targetModel.trim().toLowerCase();
   const labelTokens = new Set<string>();
   const testIdTokens = new Set<string>();
@@ -390,94 +544,116 @@ function buildModelMatchersLiteral(targetModel: string): { labelTokens: string[]
   };
 
   push(base, labelTokens);
-  push(base.replace(/\s+/g, ' '), labelTokens);
-  const collapsed = base.replace(/\s+/g, '');
+  push(base.replace(/\s+/g, " "), labelTokens);
+  const collapsed = base.replace(/\s+/g, "");
   push(collapsed, labelTokens);
-  const dotless = base.replace(/[.]/g, '');
+  const dotless = base.replace(/[.]/g, "");
   push(dotless, labelTokens);
   push(`chatgpt ${base}`, labelTokens);
   push(`chatgpt ${dotless}`, labelTokens);
   push(`gpt ${base}`, labelTokens);
   push(`gpt ${dotless}`, labelTokens);
+  // Numeric variations (5.4 ↔ 54 ↔ gpt-5-4)
+  if (base.includes("5.4") || base.includes("5-4") || base.includes("54")) {
+    push("5.4", labelTokens);
+    push("gpt-5.4", labelTokens);
+    push("gpt5.4", labelTokens);
+    push("gpt-5-4", labelTokens);
+    push("gpt5-4", labelTokens);
+    push("gpt54", labelTokens);
+    push("chatgpt 5.4", labelTokens);
+    if (!base.includes("pro")) {
+      testIdTokens.add("model-switcher-gpt-5-4");
+    }
+    testIdTokens.add("gpt-5-4");
+    testIdTokens.add("gpt5-4");
+    testIdTokens.add("gpt54");
+  }
   // Numeric variations (5.1 ↔ 51 ↔ gpt-5-1)
-  if (base.includes('5.1') || base.includes('5-1') || base.includes('51')) {
-    push('5.1', labelTokens);
-    push('gpt-5.1', labelTokens);
-    push('gpt5.1', labelTokens);
-    push('gpt-5-1', labelTokens);
-    push('gpt5-1', labelTokens);
-    push('gpt51', labelTokens);
-    push('chatgpt 5.1', labelTokens);
-    testIdTokens.add('gpt-5-1');
-    testIdTokens.add('gpt5-1');
-    testIdTokens.add('gpt51');
+  if (base.includes("5.1") || base.includes("5-1") || base.includes("51")) {
+    push("5.1", labelTokens);
+    push("gpt-5.1", labelTokens);
+    push("gpt5.1", labelTokens);
+    push("gpt-5-1", labelTokens);
+    push("gpt5-1", labelTokens);
+    push("gpt51", labelTokens);
+    push("chatgpt 5.1", labelTokens);
+    testIdTokens.add("gpt-5-1");
+    testIdTokens.add("gpt5-1");
+    testIdTokens.add("gpt51");
   }
   // Numeric variations (5.0 ↔ 50 ↔ gpt-5-0)
-  if (base.includes('5.0') || base.includes('5-0') || base.includes('50')) {
-    push('5.0', labelTokens);
-    push('gpt-5.0', labelTokens);
-    push('gpt5.0', labelTokens);
-    push('gpt-5-0', labelTokens);
-    push('gpt5-0', labelTokens);
-    push('gpt50', labelTokens);
-    push('chatgpt 5.0', labelTokens);
-    testIdTokens.add('gpt-5-0');
-    testIdTokens.add('gpt5-0');
-    testIdTokens.add('gpt50');
+  if (base.includes("5.0") || base.includes("5-0") || base.includes("50")) {
+    push("5.0", labelTokens);
+    push("gpt-5.0", labelTokens);
+    push("gpt5.0", labelTokens);
+    push("gpt-5-0", labelTokens);
+    push("gpt5-0", labelTokens);
+    push("gpt50", labelTokens);
+    push("chatgpt 5.0", labelTokens);
+    testIdTokens.add("gpt-5-0");
+    testIdTokens.add("gpt5-0");
+    testIdTokens.add("gpt50");
+  }
+  if (base.includes("thinking")) {
+    push("thinking", labelTokens);
+    testIdTokens.add("model-switcher-gpt-5-4-thinking");
+    testIdTokens.add("gpt-5-4-thinking");
+    testIdTokens.add("gpt-5.4-thinking");
+    testIdTokens.add("model-switcher-gpt-5-2-thinking");
+    testIdTokens.add("gpt-5-2-thinking");
+    testIdTokens.add("gpt-5.2-thinking");
+  }
+  if (base.includes("instant")) {
+    push("instant", labelTokens);
+    testIdTokens.add("model-switcher-gpt-5-2-instant");
+    testIdTokens.add("gpt-5-2-instant");
+    testIdTokens.add("gpt-5.2-instant");
   }
   // Numeric variations (5.2 ↔ 52 ↔ gpt-5-2)
-  if (base.includes('5.2') || base.includes('5-2') || base.includes('52')) {
-    push('5.2', labelTokens);
-    push('gpt-5.2', labelTokens);
-    push('gpt5.2', labelTokens);
-    push('gpt-5-2', labelTokens);
-    push('gpt5-2', labelTokens);
-    push('gpt52', labelTokens);
-    push('chatgpt 5.2', labelTokens);
-    // Thinking variant: explicit testid for "Thinking" picker option
-    if (base.includes('thinking')) {
-      push('thinking', labelTokens);
-      testIdTokens.add('model-switcher-gpt-5-2-thinking');
-      testIdTokens.add('gpt-5-2-thinking');
-      testIdTokens.add('gpt-5.2-thinking');
-    }
-    // Instant variant: explicit testid for "Instant" picker option
-    if (base.includes('instant')) {
-      push('instant', labelTokens);
-      testIdTokens.add('model-switcher-gpt-5-2-instant');
-      testIdTokens.add('gpt-5-2-instant');
-      testIdTokens.add('gpt-5.2-instant');
-    }
+  if (base.includes("5.2") || base.includes("5-2") || base.includes("52")) {
+    push("5.2", labelTokens);
+    push("gpt-5.2", labelTokens);
+    push("gpt5.2", labelTokens);
+    push("gpt-5-2", labelTokens);
+    push("gpt5-2", labelTokens);
+    push("gpt52", labelTokens);
+    push("chatgpt 5.2", labelTokens);
     // Base 5.2 testids (for "Auto" mode when no suffix specified)
-    if (!base.includes('thinking') && !base.includes('instant') && !base.includes('pro')) {
-      testIdTokens.add('model-switcher-gpt-5-2');
+    if (!base.includes("thinking") && !base.includes("instant") && !base.includes("pro")) {
+      testIdTokens.add("model-switcher-gpt-5-2");
     }
-    testIdTokens.add('gpt-5-2');
-    testIdTokens.add('gpt5-2');
-    testIdTokens.add('gpt52');
+    testIdTokens.add("gpt-5-2");
+    testIdTokens.add("gpt5-2");
+    testIdTokens.add("gpt52");
   }
   // Pro / research variants
-  if (base.includes('pro')) {
-    push('proresearch', labelTokens);
-    push('research grade', labelTokens);
-    push('advanced reasoning', labelTokens);
-    if (base.includes('5.1') || base.includes('5-1') || base.includes('51')) {
-      testIdTokens.add('gpt-5.1-pro');
-      testIdTokens.add('gpt-5-1-pro');
-      testIdTokens.add('gpt51pro');
+  if (base.includes("pro")) {
+    push("proresearch", labelTokens);
+    push("research grade", labelTokens);
+    push("advanced reasoning", labelTokens);
+    if (base.includes("5.4") || base.includes("5-4") || base.includes("54")) {
+      testIdTokens.add("gpt-5.4-pro");
+      testIdTokens.add("gpt-5-4-pro");
+      testIdTokens.add("gpt54pro");
     }
-    if (base.includes('5.0') || base.includes('5-0') || base.includes('50')) {
-      testIdTokens.add('gpt-5.0-pro');
-      testIdTokens.add('gpt-5-0-pro');
-      testIdTokens.add('gpt50pro');
+    if (base.includes("5.1") || base.includes("5-1") || base.includes("51")) {
+      testIdTokens.add("gpt-5.1-pro");
+      testIdTokens.add("gpt-5-1-pro");
+      testIdTokens.add("gpt51pro");
     }
-    if (base.includes('5.2') || base.includes('5-2') || base.includes('52')) {
-      testIdTokens.add('gpt-5.2-pro');
-      testIdTokens.add('gpt-5-2-pro');
-      testIdTokens.add('gpt52pro');
+    if (base.includes("5.0") || base.includes("5-0") || base.includes("50")) {
+      testIdTokens.add("gpt-5.0-pro");
+      testIdTokens.add("gpt-5-0-pro");
+      testIdTokens.add("gpt50pro");
     }
-    testIdTokens.add('pro');
-    testIdTokens.add('proresearch');
+    if (base.includes("5.2") || base.includes("5-2") || base.includes("52")) {
+      testIdTokens.add("gpt-5.2-pro");
+      testIdTokens.add("gpt-5-2-pro");
+      testIdTokens.add("gpt52pro");
+    }
+    testIdTokens.add("pro");
+    testIdTokens.add("proresearch");
   }
   base
     .split(/\s+/)
@@ -487,7 +663,7 @@ function buildModelMatchersLiteral(targetModel: string): { labelTokens: string[]
       push(token, labelTokens);
     });
 
-  const hyphenated = base.replace(/\s+/g, '-');
+  const hyphenated = base.replace(/\s+/g, "-");
   push(hyphenated, testIdTokens);
   push(collapsed, testIdTokens);
   push(dotless, testIdTokens);
@@ -500,7 +676,7 @@ function buildModelMatchersLiteral(targetModel: string): { labelTokens: string[]
     labelTokens.add(base);
   }
   if (!testIdTokens.size) {
-    testIdTokens.add(base.replace(/\s+/g, '-'));
+    testIdTokens.add(base.replace(/\s+/g, "-"));
   }
 
   return {
@@ -510,5 +686,5 @@ function buildModelMatchersLiteral(targetModel: string): { labelTokens: string[]
 }
 
 export function buildModelSelectionExpressionForTest(targetModel: string): string {
-  return buildModelSelectionExpression(targetModel, 'select');
+  return buildModelSelectionExpression(targetModel, "select");
 }

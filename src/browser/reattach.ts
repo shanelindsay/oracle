@@ -1,8 +1,8 @@
-import CDP from 'chrome-remote-interface';
-import os from 'node:os';
-import path from 'node:path';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
-import type { BrowserRuntimeMetadata, BrowserSessionConfig } from '../sessionStore.js';
+import CDP from "chrome-remote-interface";
+import os from "node:os";
+import path from "node:path";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import type { BrowserRuntimeMetadata, BrowserSessionConfig } from "../sessionStore.js";
 import {
   waitForAssistantResponse,
   captureAssistantMarkdown,
@@ -10,13 +10,20 @@ import {
   ensureNotBlocked,
   ensureLoggedIn,
   ensurePromptReady,
-} from './pageActions.js';
-import type { BrowserLogger, ChromeClient } from './types.js';
-import { launchChrome, connectToChrome, hideChromeWindow } from './chromeLifecycle.js';
-import { resolveBrowserConfig } from './config.js';
-import { syncCookies } from './cookies.js';
-import { CHATGPT_URL } from './constants.js';
-import { cleanupStaleProfileState } from './profileState.js';
+} from "./pageActions.js";
+import type { BrowserLogger, ChromeClient } from "./types.js";
+import {
+  launchChrome,
+  connectToChrome,
+  hideChromeWindow,
+  connectToRemoteChromeTarget,
+  listRemoteChromeTargets,
+} from "./chromeLifecycle.js";
+import { resolveBrowserConfig } from "./config.js";
+import { syncCookies } from "./cookies.js";
+import { CHATGPT_URL } from "./constants.js";
+import { cleanupStaleProfileState } from "./profileState.js";
+import { readDevToolsActivePortInfo } from "./detect.js";
 import {
   pickTarget,
   extractConversationIdFromUrl,
@@ -30,47 +37,22 @@ import {
   recoverPromptEcho,
   alignPromptEchoMarkdown,
   type TargetInfoLite,
-} from './reattachHelpers.js';
-
+} from "./reattachHelpers.js";
 export interface ReattachDeps {
   listTargets?: () => Promise<TargetInfoLite[]>;
   connect?: (options?: unknown) => Promise<ChromeClient>;
   waitForAssistantResponse?: typeof waitForAssistantResponse;
   captureAssistantMarkdown?: typeof captureAssistantMarkdown;
-  recoverSession?: (runtime: BrowserRuntimeMetadata, config: BrowserSessionConfig | undefined) => Promise<ReattachResult>;
+  recoverSession?: (
+    runtime: BrowserRuntimeMetadata,
+    config: BrowserSessionConfig | undefined,
+  ) => Promise<ReattachResult>;
   promptPreview?: string;
 }
 
 export interface ReattachResult {
   answerText: string;
   answerMarkdown: string;
-  runtime?: BrowserRuntimeMetadata;
-}
-
-async function readCurrentUrl(Runtime: ChromeClient['Runtime']): Promise<string | undefined> {
-  try {
-    const { result } = await Runtime.evaluate({ expression: 'location.href', returnByValue: true });
-    return typeof result?.value === 'string' ? result.value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function readCurrentTarget(
-  client: ChromeClient,
-): Promise<{ targetId?: string; url?: string }> {
-  try {
-    if (client.Target?.getTargetInfo) {
-      const info = await client.Target.getTargetInfo({});
-      return {
-        targetId: info?.targetInfo?.targetId,
-        url: info?.targetInfo?.url,
-      };
-    }
-  } catch {
-    // ignore
-  }
-  return {};
 }
 
 export async function resumeBrowserSession(
@@ -84,39 +66,66 @@ export async function resumeBrowserSession(
     (async (runtimeMeta, configMeta) =>
       resumeBrowserSessionViaNewChrome(runtimeMeta, configMeta, logger, deps));
 
-  if (!runtime.chromePort) {
-    logger('No running Chrome detected; reopening browser to locate the session.');
+  if (!runtime.chromePort && !runtime.chromeBrowserWSEndpoint) {
+    logger("No running Chrome detected; reopening browser to locate the session.");
     return recoverSession(runtime, config);
   }
 
-  const host = runtime.chromeHost ?? '127.0.0.1';
   try {
+    const liveRuntime = (await refreshAttachRuntime(runtime).catch(() => runtime)) ?? runtime;
+    const host = liveRuntime.chromeHost ?? "127.0.0.1";
+    const port =
+      liveRuntime.chromePort ?? inferPortFromBrowserWSEndpoint(liveRuntime.chromeBrowserWSEndpoint);
+    const browserWSEndpoint = liveRuntime.chromeBrowserWSEndpoint ?? undefined;
     const listTargets =
       deps.listTargets ??
-      (async () => {
-        const targets = await CDP.List({ host, port: runtime.chromePort as number });
-        return targets as unknown as TargetInfoLite[];
-      });
-    const connect = deps.connect ?? ((options?: unknown) => CDP(options as CDP.Options));
+      (async () =>
+        (await listRemoteChromeTargets({
+          host,
+          port: port ?? 9222,
+          browserWSEndpoint,
+        })) as TargetInfoLite[]);
     const targetList = (await listTargets()) as TargetInfoLite[];
-    const target = pickTarget(targetList, runtime);
-    const client: ChromeClient = (await connect({
-      host,
-      port: runtime.chromePort,
-      target: target?.targetId,
-    })) as unknown as ChromeClient;
+    const target = pickTarget(targetList, liveRuntime);
+    const connection =
+      browserWSEndpoint && !deps.connect
+        ? await connectToRemoteChromeTarget(host, port ?? 9222, logger, {
+            browserWSEndpoint,
+            targetId: target?.targetId,
+            closeTargetOnDispose: false,
+          })
+        : ({
+            client: (await (deps.connect ?? ((options?: unknown) => CDP(options as CDP.Options)))(
+              browserWSEndpoint
+                ? {
+                    target: browserWSEndpoint,
+                    local: true,
+                    targetId: target?.targetId,
+                  }
+                : {
+                    host,
+                    port,
+                    target: target?.targetId,
+                  },
+            )) as unknown as ChromeClient,
+            close: async () => undefined,
+          } as const);
+    const client: ChromeClient = connection.client;
     const { Runtime, DOM } = client;
     if (Runtime?.enable) {
       await Runtime.enable();
     }
-    if (DOM && typeof DOM.enable === 'function') {
+    if (DOM && typeof DOM.enable === "function") {
       await DOM.enable();
     }
 
     const ensureConversationOpen = async () => {
-      const { result } = await Runtime.evaluate({ expression: 'location.href', returnByValue: true });
-      const href = typeof result?.value === 'string' ? result.value : '';
-      if (href.includes('/c/')) {
+      const { result } = await Runtime.evaluate({
+        expression: "location.href",
+        returnByValue: true,
+      });
+      const href = typeof result?.value === "string" ? result.value : "";
+      if (href.includes("/c/")) {
         const currentId = extractConversationIdFromUrl(href);
         if (!runtime.conversationId || (currentId && currentId === runtime.conversationId)) {
           return;
@@ -125,14 +134,15 @@ export async function resumeBrowserSession(
       const opened = await openConversationFromSidebarWithRetry(
         Runtime,
         {
-          conversationId: runtime.conversationId ?? extractConversationIdFromUrl(runtime.tabUrl ?? ''),
+          conversationId:
+            runtime.conversationId ?? extractConversationIdFromUrl(runtime.tabUrl ?? ""),
           preferProjects: true,
           promptPreview: deps.promptPreview,
         },
         15_000,
       );
       if (!opened) {
-        throw new Error('Unable to locate prior ChatGPT conversation in sidebar.');
+        throw new Error("Unable to locate prior ChatGPT conversation in sidebar.");
       }
       await waitForLocationChange(Runtime, 15_000);
     };
@@ -142,9 +152,9 @@ export async function resumeBrowserSession(
     const timeoutMs = config?.timeoutMs ?? 120_000;
     const pingTimeoutMs = Math.min(5_000, Math.max(1_500, Math.floor(timeoutMs * 0.05)));
     await withTimeout(
-      Runtime.evaluate({ expression: '1+1', returnByValue: true }),
+      Runtime.evaluate({ expression: "1+1", returnByValue: true }),
       pingTimeoutMs,
-      'Reattach target did not respond',
+      "Reattach target did not respond",
     );
     await ensureConversationOpen();
     const minTurnIndex = await readConversationTurnIndex(Runtime, logger);
@@ -152,43 +162,71 @@ export async function resumeBrowserSession(
     const answer = await withTimeout(
       waitForResponse(Runtime, timeoutMs, logger, minTurnIndex ?? undefined),
       timeoutMs + 5_000,
-      'Reattach response timed out',
+      "Reattach response timed out",
     );
-    const recovered = await recoverPromptEcho(Runtime, answer, promptEcho, logger, minTurnIndex, timeoutMs);
-    const markdown = (await withTimeout(
-      captureMarkdown(Runtime, recovered.meta, logger),
-      15_000,
-      'Reattach markdown capture timed out',
-    )) ?? recovered.text;
+    const recovered = await recoverPromptEcho(
+      Runtime,
+      answer,
+      promptEcho,
+      logger,
+      minTurnIndex,
+      timeoutMs,
+    );
+    const markdown =
+      (await withTimeout(
+        captureMarkdown(Runtime, recovered.meta, logger),
+        15_000,
+        "Reattach markdown capture timed out",
+      )) ?? recovered.text;
     const aligned = alignPromptEchoMarkdown(recovered.text, markdown, promptEcho, logger);
-    const targetInfo = await readCurrentTarget(client);
-    const currentUrl = (await readCurrentUrl(Runtime)) ?? targetInfo.url ?? runtime.tabUrl;
-    const conversationId = extractConversationIdFromUrl(currentUrl ?? '') ?? runtime.conversationId;
-    const refreshedRuntime: BrowserRuntimeMetadata = {
-      ...runtime,
-      chromeTargetId: targetInfo.targetId ?? runtime.chromeTargetId,
-      tabUrl: currentUrl ?? runtime.tabUrl,
-      conversationId,
-    };
 
-    if (client && typeof client.close === 'function') {
-      try {
-        await client.close();
-      } catch {
-        // ignore
-      }
-    }
+    await connection.close().catch(() => undefined);
 
-    return {
-      answerText: aligned.answerText,
-      answerMarkdown: aligned.answerMarkdown,
-      runtime: refreshedRuntime,
-    };
+    return { answerText: aligned.answerText, answerMarkdown: aligned.answerMarkdown };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    logger(`Existing Chrome reattach failed (${message}); reopening browser to locate the session.`);
+    logger(
+      `Existing Chrome reattach failed (${message}); reopening browser to locate the session.`,
+    );
     return recoverSession(runtime, config);
   }
+}
+
+async function refreshAttachRuntime(
+  runtime: BrowserRuntimeMetadata,
+): Promise<BrowserRuntimeMetadata | null> {
+  if (!runtime.chromeProfileRoot) {
+    return runtime;
+  }
+  const host = runtime.chromeHost ?? "127.0.0.1";
+  const activePort = await readDevToolsActivePortInfo(runtime.chromeProfileRoot, {
+    host,
+  });
+  if (!activePort) {
+    return runtime;
+  }
+  return {
+    ...runtime,
+    chromeHost: host,
+    chromePort: activePort.port,
+    chromeBrowserWSEndpoint: activePort.browserWSEndpoint,
+  };
+}
+
+function inferPortFromBrowserWSEndpoint(browserWSEndpoint?: string): number | undefined {
+  if (!browserWSEndpoint) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(browserWSEndpoint);
+    const port = Number.parseInt(parsed.port, 10);
+    if (Number.isFinite(port) && port > 0) {
+      return port;
+    }
+  } catch {
+    // ignore malformed ws endpoints and fall back to caller defaults
+  }
+  return undefined;
 }
 
 async function resumeBrowserSessionViaNewChrome(
@@ -200,20 +238,20 @@ async function resumeBrowserSessionViaNewChrome(
   const resolved = resolveBrowserConfig(config ?? {});
   const manualLogin = Boolean(resolved.manualLogin);
   const userDataDir = manualLogin
-    ? resolved.manualLoginProfileDir ?? path.join(os.homedir(), '.oracle', 'browser-profile')
-    : await mkdtemp(path.join(os.tmpdir(), 'oracle-reattach-'));
+    ? (resolved.manualLoginProfileDir ?? path.join(os.homedir(), ".oracle", "browser-profile"))
+    : await mkdtemp(path.join(os.tmpdir(), "oracle-reattach-"));
   if (manualLogin) {
     await mkdir(userDataDir, { recursive: true });
   }
   const chrome = await launchChrome(resolved, userDataDir, logger);
-  const chromeHost = (chrome as unknown as { host?: string }).host ?? '127.0.0.1';
+  const chromeHost = (chrome as unknown as { host?: string }).host ?? "127.0.0.1";
   const client = await connectToChrome(chrome.port, logger, chromeHost);
   const { Network, Page, Runtime, DOM } = client;
 
   if (Runtime?.enable) {
     await Runtime.enable();
   }
-  if (DOM && typeof DOM.enable === 'function') {
+  if (DOM && typeof DOM.enable === "function") {
     await DOM.enable();
   }
   if (!resolved.headless && resolved.hideWindow) {
@@ -250,16 +288,19 @@ async function resumeBrowserSessionViaNewChrome(
     const opened = await openConversationFromSidebarWithRetry(
       Runtime,
       {
-        conversationId: runtime.conversationId ?? extractConversationIdFromUrl(runtime.tabUrl ?? ''),
+        conversationId:
+          runtime.conversationId ?? extractConversationIdFromUrl(runtime.tabUrl ?? ""),
         preferProjects:
           resolved.url !== CHATGPT_URL ||
-          Boolean(runtime.tabUrl && (/\/g\//.test(runtime.tabUrl) || runtime.tabUrl.includes('/project'))),
+          Boolean(
+            runtime.tabUrl && (/\/g\//.test(runtime.tabUrl) || runtime.tabUrl.includes("/project")),
+          ),
         promptPreview: deps.promptPreview,
       },
       15_000,
     );
     if (!opened) {
-      throw new Error('Unable to locate prior ChatGPT conversation in sidebar.');
+      throw new Error("Unable to locate prior ChatGPT conversation in sidebar.");
     }
     await waitForLocationChange(Runtime, 15_000);
   }
@@ -270,24 +311,18 @@ async function resumeBrowserSessionViaNewChrome(
   const minTurnIndex = await readConversationTurnIndex(Runtime, logger);
   const promptEcho = buildPromptEchoMatcher(deps.promptPreview);
   const answer = await waitForResponse(Runtime, timeoutMs, logger, minTurnIndex ?? undefined);
-  const recovered = await recoverPromptEcho(Runtime, answer, promptEcho, logger, minTurnIndex, timeoutMs);
+  const recovered = await recoverPromptEcho(
+    Runtime,
+    answer,
+    promptEcho,
+    logger,
+    minTurnIndex,
+    timeoutMs,
+  );
   const markdown = (await captureMarkdown(Runtime, recovered.meta, logger)) ?? recovered.text;
   const aligned = alignPromptEchoMarkdown(recovered.text, markdown, promptEcho, logger);
-  const targetInfo = await readCurrentTarget(client);
-  const currentUrl = (await readCurrentUrl(Runtime)) ?? targetInfo.url ?? runtime.tabUrl;
-  const conversationId = extractConversationIdFromUrl(currentUrl ?? '') ?? runtime.conversationId;
-  const refreshedRuntime: BrowserRuntimeMetadata = {
-    chromePid: chrome.pid,
-    chromePort: chrome.port,
-    chromeHost,
-    userDataDir,
-    controllerPid: process.pid,
-    chromeTargetId: targetInfo.targetId ?? runtime.chromeTargetId,
-    tabUrl: currentUrl ?? runtime.tabUrl,
-    conversationId,
-  };
 
-  if (client && typeof client.close === 'function') {
+  if (client && typeof client.close === "function") {
     try {
       await client.close();
     } catch {
@@ -301,17 +336,15 @@ async function resumeBrowserSessionViaNewChrome(
       // ignore
     }
     if (manualLogin) {
-      await cleanupStaleProfileState(userDataDir, logger, { lockRemovalMode: 'never' }).catch(() => undefined);
+      await cleanupStaleProfileState(userDataDir, logger, { lockRemovalMode: "never" }).catch(
+        () => undefined,
+      );
     } else {
       await rm(userDataDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
-  return {
-    answerText: aligned.answerText,
-    answerMarkdown: aligned.answerMarkdown,
-    runtime: refreshedRuntime,
-  };
+  return { answerText: aligned.answerText, answerMarkdown: aligned.answerMarkdown };
 }
 
 // biome-ignore lint/style/useNamingConvention: test-only export used in vitest suite

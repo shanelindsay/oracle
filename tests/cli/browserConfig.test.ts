@@ -1,11 +1,11 @@
-import { describe, expect, test } from 'vitest';
-import { buildBrowserConfig, resolveBrowserModelLabel } from '../../src/cli/browserConfig.js';
+import { describe, expect, test } from "vitest";
+import { buildBrowserConfig, resolveBrowserModelLabel } from "../../src/cli/browserConfig.js";
 
-describe('buildBrowserConfig', () => {
-  test('uses defaults when optional flags omitted', async () => {
-    const config = await buildBrowserConfig({ model: 'gpt-5.2-pro' });
+describe("buildBrowserConfig", () => {
+  test("uses defaults when optional flags omitted", async () => {
+    const config = await buildBrowserConfig({ model: "gpt-5.4-pro" });
     expect(config).toMatchObject({
-      chromeProfile: 'Default',
+      chromeProfile: "Default",
       chromePath: null,
       chromeCookiePath: null,
       url: undefined,
@@ -15,31 +15,36 @@ describe('buildBrowserConfig', () => {
       headless: undefined,
       keepBrowser: undefined,
       hideWindow: undefined,
-      desiredModel: 'GPT-5.2 Pro',
+      desiredModel: "GPT-5.4 Pro",
       debug: undefined,
       allowCookieErrors: true,
     });
   });
 
-  test('sets model strategy when provided', async () => {
-    const config = await buildBrowserConfig({
-      model: 'gpt-5.2-pro',
-      browserModelStrategy: 'current',
-    });
-    expect(config.modelStrategy).toBe('current');
+  test("maps gpt-5.4 browser runs to Thinking 5.4", async () => {
+    const config = await buildBrowserConfig({ model: "gpt-5.4" });
+    expect(config.desiredModel).toBe("Thinking 5.4");
   });
 
-  test('honors overrides and converts durations + booleans', async () => {
+  test("sets model strategy when provided", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.1',
-      browserChromeProfile: 'Profile 2',
-      browserChromePath: '/Applications/Chrome.app',
-      browserCookiePath: '/tmp/cookies.db',
-      browserUrl: 'https://chat.example.com',
-      browserTimeout: '120s',
-      browserInputTimeout: '5s',
-      browserProfileLockTimeout: '2m',
-      browserCookieWait: '4s',
+      model: "gpt-5.2-pro",
+      browserModelStrategy: "current",
+    });
+    expect(config.modelStrategy).toBe("current");
+  });
+
+  test("honors overrides and converts durations + booleans", async () => {
+    const config = await buildBrowserConfig({
+      model: "gpt-5.1",
+      browserChromeProfile: "Profile 2",
+      browserChromePath: "/Applications/Chrome.app",
+      browserCookiePath: "/tmp/cookies.db",
+      browserUrl: "https://chat.example.com",
+      browserTimeout: "120s",
+      browserInputTimeout: "5s",
+      browserProfileLockTimeout: "2m",
+      browserCookieWait: "4s",
       browserNoCookieSync: true,
       browserHeadless: true,
       browserHideWindow: true,
@@ -48,10 +53,10 @@ describe('buildBrowserConfig', () => {
       verbose: true,
     });
     expect(config).toMatchObject({
-      chromeProfile: 'Profile 2',
-      chromePath: '/Applications/Chrome.app',
-      chromeCookiePath: '/tmp/cookies.db',
-      url: 'https://chat.example.com/',
+      chromeProfile: "Profile 2",
+      chromePath: "/Applications/Chrome.app",
+      chromeCookiePath: "/tmp/cookies.db",
+      url: "https://chat.example.com/",
       timeoutMs: 120_000,
       inputTimeoutMs: 5_000,
       profileLockTimeoutMs: 120_000,
@@ -60,152 +65,233 @@ describe('buildBrowserConfig', () => {
       headless: undefined,
       hideWindow: true,
       keepBrowser: true,
-      desiredModel: 'GPT-5.2',
+      desiredModel: "GPT-5.2",
       debug: true,
       allowCookieErrors: true,
     });
   });
 
-  test('prefers explicit browser model label when provided', async () => {
+  test("prefers explicit browser model label when provided", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.2-pro',
-      browserModelLabel: 'Instant',
+      model: "gpt-5.2-pro",
+      browserModelLabel: "Instant",
     });
-    expect(config.desiredModel).toBe('GPT-5.2 Pro');
+    expect(config.desiredModel).toBe("GPT-5.4 Pro");
   });
 
-  test('falls back to canonical label when override matches base model', async () => {
+  test("falls back to canonical label when override matches base model", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.1',
-      browserModelLabel: 'gpt-5.1',
+      model: "gpt-5.1",
+      browserModelLabel: "gpt-5.1",
     });
-    expect(config.desiredModel).toBe('GPT-5.2');
+    expect(config.desiredModel).toBe("GPT-5.2");
   });
 
-  test('maps thinking Gemini model to thinking label', async () => {
+  test("maps thinking Gemini model to thinking label", async () => {
     const config = await buildBrowserConfig({
-      model: 'gemini-3-pro',
+      model: "gemini-3-pro",
     });
-    expect(config.desiredModel).toBe('Gemini 3 Pro');
+    expect(config.desiredModel).toBe("Gemini 3 Pro");
   });
 
-  test('trims whitespace around override labels', async () => {
+  test("maps deep-think Gemini model to deep-think label", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.1',
-      browserModelLabel: '  ChatGPT 5.1 Instant  ',
+      model: "gemini-3-pro-deep-think",
     });
-    expect(config.desiredModel).toBe('GPT-5.2');
+    expect(config.desiredModel).toBe("gemini-3-deep-think");
   });
 
-  test('parses remoteChrome host targets', async () => {
+  test("trims whitespace around override labels", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.2-pro',
-      remoteChrome: 'remote-host:9333',
+      model: "gpt-5.1",
+      browserModelLabel: "  ChatGPT 5.1 Instant  ",
     });
-    expect(config.remoteChrome).toEqual({ host: 'remote-host', port: 9_333 });
+    expect(config.desiredModel).toBe("GPT-5.2");
   });
 
-  test('normalizes chatgpt-url alias and adds https when missing', async () => {
+  test("parses remoteChrome host targets", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.1',
-      chatgptUrl: 'chatgpt.example.com/workspace',
+      model: "gpt-5.2-pro",
+      remoteChrome: "remote-host:9333",
     });
-    expect(config.url).toBe('https://chatgpt.example.com/workspace');
+    expect(config.remoteChrome).toEqual({ host: "remote-host", port: 9_333 });
   });
 
-  test('rejects invalid chatgpt URL protocols', async () => {
+  test("enables attach-running with auto-connect by default", async () => {
+    const config = await buildBrowserConfig({
+      model: "gpt-5.2-pro",
+      browserAttachRunning: true,
+    });
+    expect(config.attachRunning).toBe(true);
+  });
+
+  test("still accepts browser-chrome-path when attach-running is enabled", async () => {
+    const config = await buildBrowserConfig({
+      model: "gpt-5.2-pro",
+      browserAttachRunning: true,
+      browserChromePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    });
+    expect(config.attachRunning).toBe(true);
+    expect(config.chromePath).toBe("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+  });
+
+  test("rejects launcher-owned flags when attach-running is enabled", async () => {
     await expect(
       buildBrowserConfig({
-        model: 'gpt-5.1',
-        chatgptUrl: 'ftp://chatgpt.example.com',
+        model: "gpt-5.2-pro",
+        browserAttachRunning: true,
+        browserManualLogin: true,
+      }),
+    ).rejects.toThrow(/attach-running/i);
+  });
+
+  test("rejects browser-chrome-profile when attach-running is enabled", async () => {
+    await expect(
+      buildBrowserConfig({
+        model: "gpt-5.2-pro",
+        browserAttachRunning: true,
+        browserChromeProfile: "Profile 2",
+      }),
+    ).rejects.toThrow(/attach-running/i);
+  });
+
+  test("rejects browser-manual-login-profile-dir when attach-running is enabled", async () => {
+    await expect(
+      buildBrowserConfig({
+        model: "gpt-5.2-pro",
+        browserAttachRunning: true,
+        browserManualLoginProfileDir: "/tmp/oracle-profile",
+      }),
+    ).rejects.toThrow(/attach-running/i);
+  });
+
+  test("rejects inline cookie overrides when attach-running is enabled", async () => {
+    await expect(
+      buildBrowserConfig({
+        model: "gpt-5.2-pro",
+        browserAttachRunning: true,
+        browserInlineCookies: "[]",
+      }),
+    ).rejects.toThrow(/attach-running/i);
+  });
+
+  test("allows remote-chrome as an attach-running hint", async () => {
+    const config = await buildBrowserConfig({
+      model: "gpt-5.2-pro",
+      browserAttachRunning: true,
+      remoteChrome: "remote-host:9333",
+    });
+    expect(config.attachRunning).toBe(true);
+    expect(config.remoteChrome).toEqual({ host: "remote-host", port: 9_333 });
+  });
+
+  test("normalizes chatgpt-url alias and adds https when missing", async () => {
+    const config = await buildBrowserConfig({
+      model: "gpt-5.1",
+      chatgptUrl: "chatgpt.example.com/workspace",
+    });
+    expect(config.url).toBe("https://chatgpt.example.com/workspace");
+  });
+
+  test("rejects invalid chatgpt URL protocols", async () => {
+    await expect(
+      buildBrowserConfig({
+        model: "gpt-5.1",
+        chatgptUrl: "ftp://chatgpt.example.com",
       }),
     ).rejects.toThrow(/http/i);
   });
 
-  test('rejects temporary chat URLs when targeting Pro', async () => {
+  test("rejects temporary chat URLs when targeting Pro", async () => {
     await expect(
       buildBrowserConfig({
-        model: 'gpt-5.2-pro',
-        chatgptUrl: 'https://chatgpt.com/?temporary-chat=true',
+        model: "gpt-5.2-pro",
+        chatgptUrl: "https://chatgpt.com/?temporary-chat=true",
       }),
     ).rejects.toThrow(/Temporary Chat/i);
   });
 
-  test('allows temporary chat URLs when model strategy keeps current selection', async () => {
+  test("allows temporary chat URLs when model strategy keeps current selection", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.2-pro',
-      chatgptUrl: 'https://chatgpt.com/?temporary-chat=true',
-      browserModelStrategy: 'current',
+      model: "gpt-5.2-pro",
+      chatgptUrl: "https://chatgpt.com/?temporary-chat=true",
+      browserModelStrategy: "current",
     });
-    expect(config.url).toBe('https://chatgpt.com/?temporary-chat=true');
-    expect(config.modelStrategy).toBe('current');
+    expect(config.url).toBe("https://chatgpt.com/?temporary-chat=true");
+    expect(config.modelStrategy).toBe("current");
   });
 
-  test('allows temporary chat URLs when not targeting Pro', async () => {
+  test("allows temporary chat URLs when not targeting Pro", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.2',
-      chatgptUrl: 'https://chatgpt.com/?temporary-chat=true',
+      model: "gpt-5.2",
+      chatgptUrl: "https://chatgpt.com/?temporary-chat=true",
     });
-    expect(config.url).toBe('https://chatgpt.com/?temporary-chat=true');
-    expect(config.desiredModel).toBe('GPT-5.2');
+    expect(config.url).toBe("https://chatgpt.com/?temporary-chat=true");
+    expect(config.desiredModel).toBe("GPT-5.2");
   });
 
-  test('accepts IPv6 remoteChrome targets wrapped in brackets', async () => {
+  test("accepts IPv6 remoteChrome targets wrapped in brackets", async () => {
     const config = await buildBrowserConfig({
-      model: 'gpt-5.2-pro',
-      remoteChrome: '[2001:db8::1]:9222',
+      model: "gpt-5.2-pro",
+      remoteChrome: "[2001:db8::1]:9222",
     });
-    expect(config.remoteChrome).toEqual({ host: '2001:db8::1', port: 9_222 });
+    expect(config.remoteChrome).toEqual({ host: "2001:db8::1", port: 9_222 });
   });
 
-  test('rejects malformed remoteChrome targets', async () => {
+  test("rejects malformed remoteChrome targets", async () => {
     await expect(
       buildBrowserConfig({
-        model: 'gpt-5.2-pro',
-        remoteChrome: 'just-a-host',
+        model: "gpt-5.2-pro",
+        remoteChrome: "just-a-host",
       }),
     ).rejects.toThrow(/host:port/i);
   });
 
-  test('rejects remoteChrome IPv6 without brackets', async () => {
+  test("rejects remoteChrome IPv6 without brackets", async () => {
     await expect(
       buildBrowserConfig({
-        model: 'gpt-5.2-pro',
-        remoteChrome: '2001:db8::1:9222',
+        model: "gpt-5.2-pro",
+        remoteChrome: "2001:db8::1:9222",
       }),
     ).rejects.toThrow(/Wrap IPv6 addresses/i);
   });
 
-  test('rejects out-of-range remoteChrome ports', async () => {
+  test("rejects out-of-range remoteChrome ports", async () => {
     await expect(
       buildBrowserConfig({
-        model: 'gpt-5.2-pro',
-        remoteChrome: 'server:70000',
+        model: "gpt-5.2-pro",
+        remoteChrome: "server:70000",
       }),
     ).rejects.toThrow(/between 1 and 65535/i);
   });
 });
 
-describe('resolveBrowserModelLabel', () => {
-  test('returns canonical ChatGPT label when CLI value matches API model', () => {
-    expect(resolveBrowserModelLabel('gpt-5.2-pro', 'gpt-5.2-pro')).toBe('GPT-5.2 Pro');
-    expect(resolveBrowserModelLabel('GPT-5.1', 'gpt-5.1')).toBe('GPT-5.2');
+describe("resolveBrowserModelLabel", () => {
+  test("returns canonical ChatGPT label when CLI value matches API model", () => {
+    expect(resolveBrowserModelLabel("gpt-5.4-pro", "gpt-5.4-pro")).toBe("GPT-5.4 Pro");
+    expect(resolveBrowserModelLabel("gpt-5.4", "gpt-5.4")).toBe("Thinking 5.4");
+    expect(resolveBrowserModelLabel("gpt-5-pro", "gpt-5-pro")).toBe("GPT-5.4 Pro");
+    expect(resolveBrowserModelLabel("gpt-5.2-pro", "gpt-5.2-pro")).toBe("GPT-5.4 Pro");
+    expect(resolveBrowserModelLabel("gpt-5.1-pro", "gpt-5.1-pro")).toBe("GPT-5.4 Pro");
+    expect(resolveBrowserModelLabel("GPT-5.1", "gpt-5.1")).toBe("GPT-5.2");
   });
 
-  test('falls back to canonical label when input is empty', () => {
-    expect(resolveBrowserModelLabel('', 'gpt-5.1')).toBe('GPT-5.2');
+  test("falls back to canonical label when input is empty", () => {
+    expect(resolveBrowserModelLabel("", "gpt-5.1")).toBe("GPT-5.2");
   });
 
-  test('preserves descriptive labels to target alternate picker entries', () => {
-    expect(resolveBrowserModelLabel('ChatGPT 5.1 Instant', 'gpt-5.1')).toBe('ChatGPT 5.1 Instant');
+  test("preserves descriptive labels to target alternate picker entries", () => {
+    expect(resolveBrowserModelLabel("ChatGPT 5.1 Instant", "gpt-5.1")).toBe("ChatGPT 5.1 Instant");
   });
 
-  test('supports undefined or whitespace-only input', () => {
-    expect(resolveBrowserModelLabel(undefined, 'gpt-5.2-pro')).toBe('GPT-5.2 Pro');
-    expect(resolveBrowserModelLabel('   ', 'gpt-5.1')).toBe('GPT-5.2');
+  test("supports undefined or whitespace-only input", () => {
+    expect(resolveBrowserModelLabel(undefined, "gpt-5.2-pro")).toBe("GPT-5.4 Pro");
+    expect(resolveBrowserModelLabel("   ", "gpt-5.1")).toBe("GPT-5.2");
   });
 
-  test('trims descriptive labels before returning them', () => {
-    expect(resolveBrowserModelLabel('  ChatGPT 5.1 Thinking ', 'gpt-5.1')).toBe('ChatGPT 5.1 Thinking');
+  test("trims descriptive labels before returning them", () => {
+    expect(resolveBrowserModelLabel("  ChatGPT 5.1 Thinking ", "gpt-5.1")).toBe(
+      "ChatGPT 5.1 Thinking",
+    );
   });
 });
