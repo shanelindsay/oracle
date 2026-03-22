@@ -95,6 +95,7 @@ export interface SessionUserErrorMetadata {
 export interface StoredRunOptions {
   prompt?: string;
   file?: string[];
+  maxFileSizeBytes?: number;
   model?: string;
   models?: ModelName[];
   maxInput?: number;
@@ -115,6 +116,9 @@ export interface StoredRunOptions {
   baseUrl?: string;
   azure?: AzureOptions;
   effectiveModelId?: string;
+  previousResponseId?: string;
+  followupSessionId?: string;
+  followupModel?: string;
   renderPlain?: boolean;
   writeOutputPath?: string;
   timeoutSeconds?: number | 'auto';
@@ -407,6 +411,7 @@ export async function initializeSession(
     options: {
       prompt: options.prompt,
       file: options.file ?? [],
+      maxFileSizeBytes: options.maxFileSizeBytes,
       model: options.model,
       models: modelList,
       effectiveModelId: options.effectiveModelId,
@@ -427,6 +432,9 @@ export async function initializeSession(
       search: options.search,
       baseUrl: options.baseUrl,
       azure: options.azure,
+      previousResponseId: options.previousResponseId,
+      followupSessionId: options.followupSessionId,
+      followupModel: options.followupModel,
       timeoutSeconds: options.timeoutSeconds,
       httpTimeoutMs: options.httpTimeoutMs,
       zombieTimeoutMs: options.zombieTimeoutMs,

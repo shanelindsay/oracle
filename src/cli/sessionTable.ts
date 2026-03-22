@@ -21,7 +21,10 @@ export function formatSessionTableHeader(rich?: boolean): string {
   return dim(header, isRich(rich));
 }
 
-export function formatSessionTableRow(meta: SessionMetadata, options?: { rich?: boolean }): string {
+export function formatSessionTableRow(
+  meta: SessionMetadata,
+  options?: { rich?: boolean; displaySlug?: string },
+): string {
   const rich = isRich(options?.rich);
   const status = colorStatus(meta.status ?? 'unknown', rich);
   const modelLabel = (meta.model ?? 'n/a').padEnd(MODEL_PAD);
@@ -36,7 +39,8 @@ export function formatSessionTableRow(meta: SessionMetadata, options?: { rich?: 
   const costValue = resolveSessionCost(meta);
   const costRaw = costValue != null ? formatCostTable(costValue) : `${''.padStart(COST_PAD - 1)}-`;
   const cost = rich ? chalk.gray(costRaw) : costRaw;
-  const slug = rich ? chalk.cyan(meta.id) : meta.id;
+  const slugText = options?.displaySlug ?? meta.id;
+  const slug = rich ? chalk.cyan(slugText) : slugText;
   return `${status} ${model} ${mode} ${timestamp} ${chars} ${cost}  ${slug}`;
 }
 

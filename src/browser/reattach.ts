@@ -53,6 +53,7 @@ export interface ReattachDeps {
 export interface ReattachResult {
   answerText: string;
   answerMarkdown: string;
+  runtime?: BrowserRuntimeMetadata;
 }
 
 export async function resumeBrowserSession(
@@ -182,7 +183,11 @@ export async function resumeBrowserSession(
 
     await connection.close().catch(() => undefined);
 
-    return { answerText: aligned.answerText, answerMarkdown: aligned.answerMarkdown };
+    return {
+      answerText: aligned.answerText,
+      answerMarkdown: aligned.answerMarkdown,
+      runtime: liveRuntime,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     logger(
