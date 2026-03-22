@@ -49,6 +49,17 @@ describe("browser model selection matchers", () => {
     );
   });
 
+  it("treats Extended Pro as an alias for the ChatGPT Pro family", () => {
+    const { labelTokens, testIdTokens } = buildModelMatchersLiteralForTest("Extended Pro");
+    expectContains(labelTokens, "extended pro");
+    expectContains(labelTokens, "gpt-5.4 pro");
+    expectContains(labelTokens, "gpt-5 pro");
+    expect(testIdTokens).toContain("gpt-5.4-pro");
+    expect(testIdTokens).toContain("gpt-5-4-pro");
+    expect(testIdTokens).toContain("model-switcher-gpt-5-4-pro");
+    expect(testIdTokens).toContain("model-switcher-extended-pro");
+  });
+
   it("includes thinking tokens for gpt-5.2-thinking", () => {
     const { labelTokens, testIdTokens } = buildModelMatchersLiteralForTest("gpt-5.2-thinking");
     expect(labelTokens.some((t) => t.includes("thinking"))).toBe(true);
@@ -85,6 +96,11 @@ describe("browser model selection matchers", () => {
 
   it("builds composer footer matchers for generic ChatGPT header states", () => {
     expect(buildComposerSignalMatchersForTest("GPT-5.4 Pro")).toEqual({
+      includesAny: ["pro"],
+      excludesAny: ["thinking"],
+      allowBlank: false,
+    });
+    expect(buildComposerSignalMatchersForTest("Extended Pro")).toEqual({
       includesAny: ["pro"],
       excludesAny: ["thinking"],
       allowBlank: false,

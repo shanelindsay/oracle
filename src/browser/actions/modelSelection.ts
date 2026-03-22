@@ -533,6 +533,22 @@ function buildModelMatchersLiteral(targetModel: string): {
   testIdTokens: string[];
 } {
   const base = targetModel.trim().toLowerCase();
+  const hasGenericProAlias =
+    base === "extended pro" ||
+    base === "pro" ||
+    (base.includes("pro") &&
+      !base.includes("5.4") &&
+      !base.includes("5-4") &&
+      !base.includes("54") &&
+      !base.includes("5.2") &&
+      !base.includes("5-2") &&
+      !base.includes("52") &&
+      !base.includes("5.1") &&
+      !base.includes("5-1") &&
+      !base.includes("51") &&
+      !base.includes("5.0") &&
+      !base.includes("5-0") &&
+      !base.includes("50"));
   const labelTokens = new Set<string>();
   const testIdTokens = new Set<string>();
 
@@ -629,29 +645,42 @@ function buildModelMatchersLiteral(targetModel: string): {
   }
   // Pro / research variants
   if (base.includes("pro")) {
+    push("extended pro", labelTokens);
+    push("gpt-5.4 pro", labelTokens);
+    push("gpt 5.4 pro", labelTokens);
+    push("gpt-5 pro", labelTokens);
+    push("gpt 5 pro", labelTokens);
+    push("gpt-5.2 pro", labelTokens);
+    push("gpt 5.2 pro", labelTokens);
+    push("gpt-5.1 pro", labelTokens);
+    push("gpt 5.1 pro", labelTokens);
     push("proresearch", labelTokens);
     push("research grade", labelTokens);
     push("advanced reasoning", labelTokens);
-    if (base.includes("5.4") || base.includes("5-4") || base.includes("54")) {
+    if (base.includes("5.4") || base.includes("5-4") || base.includes("54") || hasGenericProAlias) {
       testIdTokens.add("gpt-5.4-pro");
       testIdTokens.add("gpt-5-4-pro");
       testIdTokens.add("gpt54pro");
     }
-    if (base.includes("5.1") || base.includes("5-1") || base.includes("51")) {
+    if (base.includes("5.1") || base.includes("5-1") || base.includes("51") || hasGenericProAlias) {
       testIdTokens.add("gpt-5.1-pro");
       testIdTokens.add("gpt-5-1-pro");
       testIdTokens.add("gpt51pro");
     }
-    if (base.includes("5.0") || base.includes("5-0") || base.includes("50")) {
+    if (base.includes("5.0") || base.includes("5-0") || base.includes("50") || hasGenericProAlias) {
       testIdTokens.add("gpt-5.0-pro");
       testIdTokens.add("gpt-5-0-pro");
       testIdTokens.add("gpt50pro");
     }
-    if (base.includes("5.2") || base.includes("5-2") || base.includes("52")) {
+    if (base.includes("5.2") || base.includes("5-2") || base.includes("52") || hasGenericProAlias) {
       testIdTokens.add("gpt-5.2-pro");
       testIdTokens.add("gpt-5-2-pro");
       testIdTokens.add("gpt52pro");
     }
+    testIdTokens.add("model-switcher-gpt-5-4-pro");
+    testIdTokens.add("model-switcher-gpt-5.4-pro");
+    testIdTokens.add("model-switcher-gpt-5-pro");
+    testIdTokens.add("model-switcher-extended-pro");
     testIdTokens.add("pro");
     testIdTokens.add("proresearch");
   }
