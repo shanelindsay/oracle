@@ -1214,7 +1214,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
     if (imageArtifacts.markdownSuffix) {
       answerMarkdown += imageArtifacts.markdownSuffix;
     }
-    const durationMs = Date.now() - startedAt;
+    const totalDurationMs = Date.now() - startedAt;
     const answerChars = answerText.length;
     const answerTokens = estimateTokenCount(answerMarkdown);
     return {
@@ -1223,7 +1223,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       answerHtml: answerHtml.length > 0 ? answerHtml : undefined,
       generatedImages: imageArtifacts.generatedImages,
       savedImages: imageArtifacts.savedImages,
-      tookMs: durationMs,
+      tookMs: totalDurationMs,
       answerTokens,
       answerChars,
       chromePid: chrome.pid,
