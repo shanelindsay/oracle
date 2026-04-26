@@ -1,22 +1,14 @@
 #!/usr/bin/env bun
 import process from "node:process";
 
-type BunBuildConfig = {
-  entrypoints: string[];
-  outdir?: string;
-  target?: string;
-  minify?: boolean;
-  write?: boolean;
-  sourcemap?: "inline" | "external" | "none";
-};
+type BunBuildConfig = Parameters<typeof Bun.build>[0];
 
-const buildConfig: BunBuildConfig = {
+const buildConfig = {
   entrypoints: ["./bin/oracle-cli.js"],
   outdir: "./.bun-check",
   target: "bun",
   minify: false,
-  write: false,
-};
+} satisfies BunBuildConfig;
 
 const result = await Bun.build(buildConfig);
 
