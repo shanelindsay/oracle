@@ -1428,6 +1428,9 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   }
 
   const preferredEngine = options.engine ?? userConfig.engine;
+  const apiDisabled =
+    process.env.ORACLE_DISABLE_API === "1" ||
+    (process.env.ORACLE_DISABLE_API !== "0" && userConfig.disableApi === true);
   let engine: EngineMode = resolveEngine({
     engine: preferredEngine,
     browserFlag: options.browser,
@@ -1435,6 +1438,11 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   });
   if (options.projectSources) {
     engine = "browser";
+  }
+  if (engine === "api" && apiDisabled) {
+    throw new Error(
+      "API mode is disabled on this machine. Use browser mode via /home/sl/vault/scripts/oracle-run.sh.",
+    );
   }
   if (options.browser) {
     console.log(chalk.yellow("`--browser` is deprecated; use `--engine browser` instead."));
@@ -1515,14 +1523,29 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     );
   }
   if (isClaude && engine === "browser") {
+    if (apiDisabled) {
+      throw new Error(
+        "Claude models require API mode, but API mode is disabled on this machine. Use a browser-compatible GPT or Gemini model instead.",
+      );
+    }
     console.log(chalk.dim("Browser engine is not supported for Claude models; switching to API."));
     engine = "api";
   }
   if (isCodex && engine === "browser") {
+    if (apiDisabled) {
+      throw new Error(
+        "gpt-5.1-codex requires API mode, but API mode is disabled on this machine. Use a browser-compatible GPT model instead.",
+      );
+    }
     console.log(chalk.dim("Browser engine is not supported for gpt-5.1-codex; switching to API."));
     engine = "api";
   }
   if (normalizedMultiModels.length > 0) {
+    if (apiDisabled) {
+      throw new Error(
+        "--models requires API mode, but API mode is disabled on this machine. Use a single browser-compatible model instead.",
+      );
+    }
     engine = "api";
   }
   if (remoteHost && normalizedMultiModels.length > 0) {
@@ -1539,6 +1562,11 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     );
   }
   if (engine === "browser" && includesGeminiApiOnly) {
+    if (apiDisabled) {
+      throw new Error(
+        "gemini-3.1-pro is API-only, but API mode is disabled on this machine. Use gemini-3-pro for browser mode instead.",
+      );
+    }
     console.log(chalk.dim("gemini-3.1-pro is API-only today; switching to API."));
     engine = "api";
   }

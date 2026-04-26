@@ -346,7 +346,10 @@ interface WizardAnswers {
 async function askOracleFlow(version: string, userConfig: UserConfig): Promise<void> {
   const modelChoices = Object.keys(MODEL_CONFIGS) as ModelName[];
   const hasApiKey = Boolean(process.env.OPENAI_API_KEY);
-  const initialMode: SessionMode = hasApiKey ? "api" : "browser";
+  const apiDisabled =
+    process.env.ORACLE_DISABLE_API === "1" ||
+    (process.env.ORACLE_DISABLE_API !== "0" && userConfig.disableApi === true);
+  const initialMode: SessionMode = hasApiKey && !apiDisabled ? "api" : "browser";
   const preferredMode: SessionMode = (userConfig.engine as SessionMode | undefined) ?? initialMode;
 
   const wizardQuestions = [
@@ -355,7 +358,7 @@ async function askOracleFlow(version: string, userConfig: UserConfig): Promise<v
       type: "input",
       message: "Paste your prompt text or a path to a file (leave blank to cancel):",
     },
-    ...(hasApiKey
+    ...(hasApiKey && !apiDisabled
       ? [
           {
             name: "mode",

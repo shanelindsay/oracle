@@ -71,6 +71,7 @@ export interface RemoteViaSshReverseTunnelConfig {
 
 export interface UserConfig {
   engine?: EnginePreference;
+  disableApi?: boolean;
   model?: string;
   search?: "on" | "off";
   maxFileSizeBytes?: number;
