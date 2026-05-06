@@ -24,6 +24,26 @@ describe("resolveRunOptionsFromConfig", () => {
     expect(resolvedEngine).toBe("api");
   });
 
+  it("blocks api engine when config disables api", () => {
+    expect(() =>
+      resolveRunOptionsFromConfig({
+        prompt: basePrompt,
+        engine: "api",
+        userConfig: { disableApi: true },
+      }),
+    ).toThrow("API mode is disabled on this machine");
+  });
+
+  it("blocks api engine when ORACLE_DISABLE_API is set", () => {
+    expect(() =>
+      resolveRunOptionsFromConfig({
+        prompt: basePrompt,
+        engine: "api",
+        env: { ORACLE_DISABLE_API: "1" } as NodeJS.ProcessEnv,
+      }),
+    ).toThrow("API mode is disabled on this machine");
+  });
+
   it("defaults to gpt-5.5-pro when model not provided", () => {
     const { runOptions } = resolveRunOptionsFromConfig({
       prompt: basePrompt,
@@ -203,6 +223,17 @@ describe("resolveRunOptionsFromConfig", () => {
     expect(engineCoercedToApi).toBe(true);
   });
 
+  it("blocks browser-to-api coercion when api is disabled", () => {
+    expect(() =>
+      resolveRunOptionsFromConfig({
+        prompt: basePrompt,
+        model: "gpt-5.1-codex",
+        engine: "browser",
+        userConfig: { disableApi: true },
+      }),
+    ).toThrow("API mode is disabled on this machine");
+  });
+
   it("coerces browser engine to api for multi-model codex runs", () => {
     const { resolvedEngine } = resolveRunOptionsFromConfig({
       prompt: basePrompt,
@@ -219,7 +250,7 @@ describe("resolveRunOptionsFromConfig", () => {
     });
 
     expect(runOptions.model).toBe("gpt-5.1");
-    expect(runOptions.models).toEqual(["gpt-5.1", "gemini-3-pro", "claude-4.5-sonnet"]);
+    expect(runOptions.models).toEqual(["gpt-5.1", "gemini-3-pro", "claude-4.6-sonnet"]);
   });
 
   it("rejects browser engine for grok when explicitly set", () => {

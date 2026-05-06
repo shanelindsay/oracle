@@ -89,14 +89,18 @@ function resolveSessionTabRef(meta: SessionMetadata): string {
   const runtime = meta?.browser?.runtime ?? {};
   const harvest = meta?.browser?.harvest ?? {};
   return (
-    harvest.targetId ??
-    runtime.chromeTargetId ??
     harvest.url ??
     runtime.tabUrl ??
     harvest.conversationId ??
     runtime.conversationId ??
+    harvest.targetId ??
+    runtime.chromeTargetId ??
     "current"
   );
+}
+
+export function resolveSessionTabRefForTest(meta: SessionMetadata): string {
+  return resolveSessionTabRef(meta);
 }
 
 async function persistHarvest(

@@ -13,21 +13,14 @@ export {
   uploadAttachmentFile,
   waitForAttachmentCompletion,
   waitForUserTurnAttachments,
+  buildUserTurnAttachmentExpressionForTest,
 } from "./actions/attachments.js";
-export {
-  normalizeProjectSourcesUrl,
-  summarizeProjectSourcesResult,
-  waitForProjectSourcesReady,
-  listProjectSources,
-  uploadProjectSources,
-  deleteProjectSourcesByName,
-  resolveProjectSourceDeleteNames,
-} from "./actions/projectSources.js";
 export {
   waitForAssistantResponse,
   readAssistantSnapshot,
   captureAssistantMarkdown,
   buildAssistantExtractorForTest,
+  buildAssistantSnapshotExpressionForTest,
   buildConversationDebugExpressionForTest,
   buildMarkdownFallbackExtractorForTest,
   buildCopyExpressionForTest,

@@ -3,8 +3,6 @@ import "dotenv/config";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
-import fs from "node:fs/promises";
-import path from "node:path";
 import { Command, Option } from "commander";
 import type { OptionValues } from "commander";
 // Allow `npx @steipete/oracle oracle-mcp` to resolve the MCP server even though npx runs the default binary.
@@ -15,6 +13,7 @@ if (process.argv[2] === "oracle-mcp") {
 }
 import { resolveEngine, type EngineMode, defaultWaitPreference } from "../src/cli/engine.js";
 import { shouldRequirePrompt } from "../src/cli/promptRequirement.js";
+import { resolveDashPrompt } from "../src/cli/stdin.js";
 import chalk from "chalk";
 import type { SessionMetadata, SessionMode, BrowserSessionConfig } from "../src/sessionStore.js";
 import { sessionStore, pruneOldSessions } from "../src/sessionStore.js";
@@ -28,13 +27,13 @@ import {
 import { isKnownModel } from "../src/oracle/modelResolver.js";
 import type { ModelName, PreviewMode, RunOracleOptions } from "../src/oracle.js";
 import { CHATGPT_URL } from "../src/browserMode.js";
-import { runBrowserMode } from "../src/browserMode.js";
 import { createRemoteBrowserExecutor } from "../src/remote/client.js";
 import { createGeminiWebExecutor } from "../src/gemini-web/index.js";
 import { applyHelpStyling } from "../src/cli/help.js";
 import {
   collectPaths,
   collectModelList,
+  collectTextValues,
   parseFloatOption,
   parseIntOption,
   parseSearchOption,
@@ -100,8 +99,6 @@ interface CliOptions extends OptionValues {
   render?: boolean;
   model: string;
   models?: string[];
-  projectSources?: "add" | "delete" | "replace" | "sync";
-  source?: string[];
   force?: boolean;
   slug?: string;
   filesReport?: boolean;
@@ -131,11 +128,13 @@ interface CliOptions extends OptionValues {
   browserChromeProfile?: string;
   browserChromePath?: string;
   browserCookiePath?: string;
+  browserAttachRunning?: boolean;
   chatgptUrl?: string;
   browserUrl?: string;
   browserTimeout?: string;
   browserInputTimeout?: string;
   browserProfileLockTimeout?: string;
+  browserMaxConcurrentTabs?: string;
   browserCookieWait?: string;
   browserNoCookieSync?: boolean;
   browserInlineCookiesFile?: string;
@@ -149,6 +148,8 @@ interface CliOptions extends OptionValues {
   browserManualLogin?: boolean;
   browserManualLoginProfileDir?: string;
   browserThinkingTime?: "light" | "standard" | "extended" | "heavy";
+  browserResearch?: "off" | "deep";
+  browserFollowUp?: string[];
   browserAllowCookieErrors?: boolean;
   browserAttachments?: string;
   browserInlineFiles?: boolean;
@@ -214,16 +215,20 @@ const normalizedArgv = process.argv.map((arg, index) => {
 const rawCliArgs = normalizedArgv.slice(2);
 const userCliArgs = rawCliArgs[0] === CLI_ENTRYPOINT ? rawCliArgs.slice(1) : rawCliArgs;
 const isTty = process.stdout.isTTY;
+const suppressIntro =
+  userCliArgs[0] === "bridge" &&
+  (userCliArgs[1] === "codex-config" || userCliArgs[1] === "claude-config");
 
 const program = new Command();
 let introPrinted = false;
 program.hook("preAction", () => {
+  if (suppressIntro) return;
   if (introPrinted) return;
   console.log(formatIntroLine(VERSION, { env: process.env, richTty: isTty }));
   introPrinted = true;
 });
 applyHelpStyling(program, VERSION, isTty);
-program.hook("preAction", (thisCommand) => {
+program.hook("preAction", async (thisCommand) => {
   if (thisCommand !== program) {
     return;
   }
@@ -240,6 +245,11 @@ program.hook("preAction", (thisCommand) => {
   if (!opts.prompt && positional) {
     opts.prompt = positional;
     thisCommand.setOptionValue("prompt", positional);
+  }
+  const resolvedPrompt = await resolveDashPrompt(opts.prompt);
+  if (resolvedPrompt !== opts.prompt) {
+    opts.prompt = resolvedPrompt;
+    thisCommand.setOptionValue("prompt", resolvedPrompt);
   }
   if (shouldRequirePrompt(userCliArgs, opts)) {
     console.log(
@@ -307,7 +317,7 @@ program
   .option("-s, --slug <words>", "Custom session slug (3-5 words).")
   .option(
     "-m, --model <model>",
-    'Model to target (gpt-5.5-pro default). Also gpt-5.5, gpt-5.5-pro, gpt-5.4, gpt-5.1-pro, gpt-5-pro, gpt-5.1, gpt-5.1-codex API-only, gpt-5.2, gpt-5.2-instant, gpt-5.2-pro, gemini-3.1-pro API-only, gemini-3-pro, claude-4.5-sonnet, claude-4.1-opus, or ChatGPT labels like "5.2 Thinking" for browser runs).',
+    'Model to target (gpt-5.5-pro default). Also gpt-5.5, gpt-5.4-pro, gpt-5.4, gpt-5.1-pro, gpt-5-pro, gpt-5.1, gpt-5.1-codex API-only, gpt-5.2, gpt-5.2-instant, gpt-5.2-pro, gemini-3.1-pro API-only, gemini-3-pro, claude-4.6-sonnet, claude-4.1-opus, or ChatGPT labels like "5.5 Pro" / "5.2 Thinking" for browser runs).',
     normalizeModelOption,
   )
   .addOption(
@@ -328,18 +338,6 @@ program
     new Option("--mode <mode>", "Alias for --engine (api | browser).")
       .choices(["api", "browser"])
       .hideHelp(),
-  )
-  .addOption(
-    new Option(
-      "--project-sources <operation>",
-      "Manage ChatGPT project Sources directly (add | delete | replace | sync). Requires browser automation and a ChatGPT project URL.",
-    ).choices(["add", "delete", "replace", "sync"]),
-  )
-  .option(
-    "--source <names...>",
-    "Source names to target for project source delete/replace (defaults to incoming --file basenames for replace).",
-    collectPaths,
-    [],
   )
   .option(
     "--files-report",
@@ -363,7 +361,7 @@ program
   .addOption(
     new Option(
       "--timeout <seconds|auto>",
-      "Overall timeout before aborting the API call (auto = 60m for gpt-5.5-pro, 120s otherwise).",
+      "Overall timeout before aborting the API call (auto = 60m for Pro models, 120s otherwise).",
     )
       .argParser(parseTimeoutOption)
       .default("auto"),
@@ -481,6 +479,12 @@ program
   )
   .addOption(
     new Option(
+      "--browser-attach-running",
+      "Attach to a running local browser session instead of launching Chrome (defaults to 127.0.0.1:9222; combine with --remote-chrome to hint a different host:port).",
+    ),
+  )
+  .addOption(
+    new Option(
       "--chatgpt-url <url>",
       `Override the ChatGPT web URL (e.g., workspace/folder like https://chatgpt.com/g/.../project; default ${CHATGPT_URL}).`,
     ),
@@ -525,6 +529,12 @@ program
     new Option(
       "--browser-profile-lock-timeout <ms|s|m|h>",
       "Wait for the shared manual-login profile lock before sending (serializes parallel runs).",
+    ).hideHelp(),
+  )
+  .addOption(
+    new Option(
+      "--browser-max-concurrent-tabs <n>",
+      "Soft limit for concurrent ChatGPT tabs sharing one manual-login profile (default 3).",
     ).hideHelp(),
   )
   .addOption(
@@ -613,6 +623,26 @@ program
   )
   .addOption(
     new Option(
+      "--browser-research <mode>",
+      "Browser research mode: deep activates ChatGPT Deep Research.",
+    ).choices(["off", "deep"]),
+  )
+  .addOption(
+    new Option(
+      "--browser-archive <mode>",
+      "Archive completed ChatGPT browser conversations after local artifacts are saved (auto archives successful non-project one-shots only).",
+    ).choices(["auto", "always", "never"]),
+  )
+  .addOption(
+    new Option(
+      "--browser-follow-up <prompt>",
+      "Submit an additional prompt in the same ChatGPT browser conversation after the initial answer; repeat for multi-turn consults.",
+    )
+      .argParser(collectTextValues)
+      .default([]),
+  )
+  .addOption(
+    new Option(
       "--browser-allow-cookie-errors",
       "Continue even if Chrome cookies cannot be copied.",
     ).hideHelp(),
@@ -628,7 +658,7 @@ program
   .addOption(
     new Option(
       "--remote-chrome <host:port>",
-      "Connect to remote Chrome DevTools Protocol (e.g., 192.168.1.10:9222 or [2001:db8::1]:9222 for IPv6).",
+      "Connect to remote Chrome DevTools Protocol, or when combined with --browser-attach-running use this host:port as the local attach hint.",
     ),
   )
   .option(
@@ -665,21 +695,16 @@ program
   .addOption(
     new Option(
       "--generate-image <file>",
-      "Generate image and save to file. Supports Gemini web/cookie mode and ChatGPT browser mode when the assistant returns downloadable image artifacts.",
+      "Generate image and save to file (Gemini browser mode; ChatGPT browser mode saves downloadable image artifacts when present).",
     ),
   )
   .addOption(
     new Option(
       "--edit-image <file>",
-      "Edit existing image (use with --output, Gemini web/cookie mode only). For ChatGPT browser mode, attach source images with --file and use --generate-image for the output path.",
+      "Edit existing image (Gemini browser mode; for ChatGPT attach source images with --file and use --generate-image for output).",
     ),
   )
-  .addOption(
-    new Option(
-      "--output <file>",
-      "Output file path for image operations. Gemini uses it for edit flows; ChatGPT browser mode also honors it as an image-save target when downloadable images are returned.",
-    ),
-  )
+  .addOption(new Option("--output <file>", "Output file path for image operations."))
   .addOption(
     new Option(
       "--aspect <ratio>",
@@ -823,6 +848,16 @@ bridgeCommand
   .command("claude-config")
   .description("Print a Claude Code MCP config snippet (.mcp.json) for oracle-mcp.")
   .option("--print-token", "Include ORACLE_REMOTE_TOKEN in the snippet.", false)
+  .option(
+    "--local-browser",
+    "Use a local signed-in Chrome profile instead of a remote bridge.",
+    false,
+  )
+  .option("--oracle-home-dir <path>", "Override ORACLE_HOME_DIR in the generated snippet.")
+  .option(
+    "--browser-profile-dir <path>",
+    "Override ORACLE_BROWSER_PROFILE_DIR in the generated snippet.",
+  )
   .action(async (commandOptions) => {
     const { runBridgeClaudeConfig } = await import("../src/cli/bridge/claudeConfig.js");
     await runBridgeClaudeConfig(commandOptions);
@@ -1020,11 +1055,12 @@ function buildRunOptions(
       "auto",
     browserInlineFiles: overrides.browserInlineFiles ?? options.browserInlineFiles ?? false,
     browserBundleFiles: overrides.browserBundleFiles ?? options.browserBundleFiles ?? false,
+    generateImage: overrides.generateImage ?? options.generateImage,
+    outputPath: overrides.outputPath ?? options.output,
+    browserFollowUps: overrides.browserFollowUps ?? options.browserFollowUp ?? [],
     background: overrides.background ?? undefined,
     renderPlain: overrides.renderPlain ?? options.renderPlain ?? false,
     writeOutputPath: overrides.writeOutputPath ?? options.writeOutputPath,
-    generateImage: overrides.generateImage ?? options.generateImage,
-    outputPath: overrides.outputPath ?? options.output,
   };
 }
 
@@ -1247,11 +1283,10 @@ function buildRunOptionsFromMetadata(metadata: SessionMetadata): RunOracleOption
     browserAttachments: stored.browserAttachments,
     browserInlineFiles: stored.browserInlineFiles,
     browserBundleFiles: stored.browserBundleFiles,
+    browserFollowUps: stored.browserFollowUps,
     background: stored.background,
     renderPlain: stored.renderPlain,
     writeOutputPath: stored.writeOutputPath,
-    generateImage: stored.generateImage,
-    outputPath: stored.outputPath,
   };
 }
 
@@ -1261,69 +1296,6 @@ function getSessionMode(metadata: SessionMetadata): SessionMode {
 
 function getBrowserConfigFromMetadata(metadata: SessionMetadata): BrowserSessionConfig | undefined {
   return metadata.options?.browserConfig ?? metadata.browser?.config;
-}
-
-async function runProjectSourcesCommand(args: {
-  options: CliOptions;
-  browserConfig: BrowserSessionConfig;
-  browserExecutor?: typeof runBrowserMode;
-}): Promise<void> {
-  const { options, browserConfig } = args;
-  const executeBrowser = args.browserExecutor ?? runBrowserMode;
-  const operation = options.projectSources;
-  if (!operation) {
-    throw new Error("Missing --project-sources operation.");
-  }
-  const isProjectUrl = (browserConfig.url ?? "").includes("/project");
-  if (!isProjectUrl) {
-    throw new Error(
-      "--project-sources requires --chatgpt-url (or browser.chatgptUrl config) to point at a ChatGPT project URL.",
-    );
-  }
-
-  const deleteNames = Array.from(new Set((options.source ?? []).map((name) => name.trim()))).filter(
-    Boolean,
-  );
-  const attachments = await Promise.all(
-    (options.file ?? []).map(async (filePath) => {
-      const absolutePath = path.isAbsolute(filePath) ? filePath : path.resolve(process.cwd(), filePath);
-      const stats = await fs.stat(absolutePath);
-      return {
-        path: absolutePath,
-        displayPath: path.relative(process.cwd(), absolutePath) || path.basename(absolutePath),
-        sizeBytes: stats.size,
-      };
-    }),
-  );
-
-  if (operation === "delete" && deleteNames.length === 0) {
-    throw new Error("--project-sources delete requires at least one --source <name>.");
-  }
-  if (operation !== "delete" && attachments.length === 0) {
-    throw new Error(`--project-sources ${operation} requires at least one --file.`);
-  }
-
-  console.log(
-    chalk.dim(
-      `Managing ChatGPT project sources (${operation}) against ${browserConfig.url ?? CHATGPT_URL}`,
-    ),
-  );
-  const result = await executeBrowser({
-    prompt: "",
-    attachments,
-    projectSources: {
-      operation,
-      deleteNames,
-    },
-    config: browserConfig,
-    log: ((message?: string) => {
-      if (typeof message === "string") {
-        console.log(message);
-      }
-    }) as Parameters<typeof runBrowserMode>[0]["log"],
-    verbose: options.verbose,
-  });
-  console.log(result.answerMarkdown || result.answerText);
 }
 
 async function runRootCommand(options: CliOptions): Promise<void> {
@@ -1436,14 +1408,6 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     browserFlag: options.browser,
     env: process.env,
   });
-  if (options.projectSources) {
-    engine = "browser";
-  }
-  if (engine === "api" && apiDisabled) {
-    throw new Error(
-      "API mode is disabled on this machine. Use browser mode via /home/sl/vault/scripts/oracle-run.sh.",
-    );
-  }
   if (options.browser) {
     console.log(chalk.yellow("`--browser` is deprecated; use `--engine browser` instead."));
   }
@@ -1570,6 +1534,16 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     console.log(chalk.dim("gemini-3.1-pro is API-only today; switching to API."));
     engine = "api";
   }
+  if (engine === "api" && apiDisabled) {
+    throw new Error(
+      "API mode is disabled on this machine. Use browser mode via /home/sl/vault/scripts/oracle-run.sh.",
+    );
+  }
+  const browserFollowUpCount =
+    options.browserFollowUp?.filter((entry) => entry.trim().length > 0).length ?? 0;
+  if (engine !== "browser" && browserFollowUpCount > 0) {
+    throw new Error("--browser-follow-up requires --engine browser.");
+  }
   const effectiveModelId = resolvedModel.startsWith("gemini")
     ? resolveGeminiModelId(resolvedModel)
     : isKnownModel(resolvedModel)
@@ -1664,6 +1638,22 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     return;
   }
 
+  const getSource = (key: keyof CliOptions) =>
+    program.getOptionValueSource?.(key as string) ?? undefined;
+  applyBrowserDefaultsFromConfig(options, userConfig, getSource);
+
+  const sessionMode: SessionMode = engine === "browser" ? "browser" : "api";
+  const browserModelLabelOverride =
+    sessionMode === "browser" ? resolveBrowserModelLabel(cliModelArg, resolvedModel) : undefined;
+  const browserConfig =
+    sessionMode === "browser"
+      ? await buildBrowserConfig({
+          ...options,
+          model: resolvedModel,
+          browserModelLabel: browserModelLabelOverride,
+        })
+      : undefined;
+
   if (previewMode) {
     if (!options.prompt) {
       throw new Error("Prompt is required when using --dry-run/preview.");
@@ -1700,6 +1690,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
           version: VERSION,
           previewMode,
           log: console.log,
+          browserConfig,
         },
         {},
       );
@@ -1758,6 +1749,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
 
   const duplicateBlocked = await shouldBlockDuplicatePrompt({
     prompt: resolvedOptions.prompt,
+    browserFollowUps: resolvedOptions.browserFollowUp,
     force: options.force,
     sessionStore,
     log: console.log,
@@ -1780,28 +1772,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     }
   }
 
-  const getSource = (key: keyof CliOptions) =>
-    program.getOptionValueSource?.(key as string) ?? undefined;
-  applyBrowserDefaultsFromConfig(options, userConfig, getSource);
-
   const notifications = resolveNotificationSettings({
     cliNotify: options.notify,
     cliNotifySound: options.notifySound,
     env: process.env,
     config: userConfig.notify,
   });
-
-  const sessionMode: SessionMode = engine === "browser" ? "browser" : "api";
-  const browserModelLabelOverride =
-    sessionMode === "browser" ? resolveBrowserModelLabel(cliModelArg, resolvedModel) : undefined;
-  const browserConfig =
-    sessionMode === "browser"
-      ? await buildBrowserConfig({
-          ...options,
-          model: resolvedModel,
-          browserModelLabel: browserModelLabelOverride,
-        })
-      : undefined;
 
   let browserDeps: BrowserSessionRunnerDeps | undefined;
   if (browserConfig && remoteHost) {
@@ -1826,18 +1802,6 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     }
   }
   const remoteExecutionActive = Boolean(browserDeps);
-
-  if (options.projectSources) {
-    if (!browserConfig) {
-      throw new Error("Failed to resolve browser config for --project-sources.");
-    }
-    await runProjectSourcesCommand({
-      options,
-      browserConfig,
-      browserExecutor: browserDeps?.executeBrowser,
-    });
-    return;
-  }
 
   if (options.dryRun) {
     const baseRunOptions = buildRunOptions(resolvedOptions, {
@@ -2261,6 +2225,10 @@ function printDebugHelp(cliName: string): void {
     ["--browser-chrome-profile <name>", "Reuse cookies from a specific Chrome profile."],
     ["--browser-chrome-path <path>", "Point to a custom Chrome/Chromium binary."],
     ["--browser-cookie-path <path>", "Use a specific Chrome/Chromium cookie store file."],
+    [
+      "--browser-attach-running",
+      "Attach to your current Chrome session through its local remote debugging toggle.",
+    ],
     ["--browser-url <url>", "Alias for --chatgpt-url."],
     ["--browser-timeout <ms|s|m>", "Cap total wait time for the assistant response."],
     ["--browser-input-timeout <ms|s|m>", "Cap how long we wait for the composer textarea."],

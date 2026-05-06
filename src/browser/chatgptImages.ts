@@ -1,12 +1,19 @@
-import path from "node:path";
 import fs from "node:fs/promises";
+import path from "node:path";
 import type {
-  ChromeClient,
   BrowserGeneratedImage,
   BrowserLogger,
+  ChromeClient,
   SavedBrowserImage,
 } from "./types.js";
-import { CONVERSATION_TURN_SELECTOR, ASSISTANT_ROLE_SELECTOR } from "./constants.js";
+import { ASSISTANT_ROLE_SELECTOR, CONVERSATION_TURN_SELECTOR } from "./constants.js";
+import { delay } from "./utils.js";
+import { readAssistantSnapshot } from "./pageActions.js";
+import { getOracleHomeDir } from "../oracleHome.js";
+import { resolveSessionArtifactsDir } from "./artifacts.js";
+
+const GENERATED_IMAGE_WAIT_MIN_MS = 15_000;
+const GENERATED_IMAGE_WAIT_MAX_MS = 15 * 60_000;
 
 function extractFileId(url: string): string | undefined {
   try {
@@ -41,6 +48,26 @@ function buildAssistantImageExpression(minTurnIndex?: number): string {
     const MIN_TURN_INDEX = ${minTurnLiteral};
     const CONVERSATION_SELECTOR = ${conversationLiteral};
     const ASSISTANT_SELECTOR = ${assistantLiteral};
+    const isGeneratedImage = (img) => {
+      const url = img?.src || '';
+      if (!url.includes('/backend-api/estuary/content?id=file_')) return false;
+      const alt = String(img.alt || '').toLowerCase();
+      if (alt.includes('generated image')) return true;
+      let node = img;
+      while (node instanceof HTMLElement) {
+        if (String(node.id || '').startsWith('image-')) return true;
+        if (String(node.className || '').includes('imagegen-image')) return true;
+        node = node.parentElement;
+      }
+      return false;
+    };
+    const serializeImages = (root) =>
+      Array.from(root.querySelectorAll('img')).filter(isGeneratedImage).map((img) => ({
+        url: img.src || '',
+        alt: img.alt || '',
+        width: img.naturalWidth || 0,
+        height: img.naturalHeight || 0,
+      }));
     const isAssistantTurn = (node) => {
       if (!(node instanceof HTMLElement)) return false;
       const turnAttr = (node.getAttribute('data-turn') || node.dataset?.turn || '').toLowerCase();
@@ -57,15 +84,25 @@ function buildAssistantImageExpression(minTurnIndex?: number): string {
       if (!isAssistantTurn(turn)) continue;
       if (MIN_TURN_INDEX >= 0 && index < MIN_TURN_INDEX) continue;
       const messageRoot = turn.querySelector(ASSISTANT_SELECTOR) || turn;
-      const images = Array.from(messageRoot.querySelectorAll('img')).map((img) => ({
+      const images = serializeImages(messageRoot);
+      if (images.length > 0) return images;
+    }
+    const boundary =
+      MIN_TURN_INDEX > 0 && turns.length > 0
+        ? turns[Math.min(MIN_TURN_INDEX - 1, turns.length - 1)]
+        : null;
+    return Array.from(document.querySelectorAll('img'))
+      .filter(isGeneratedImage)
+      .filter((img) => {
+        if (!boundary) return true;
+        return Boolean(boundary.compareDocumentPosition(img) & Node.DOCUMENT_POSITION_FOLLOWING);
+      })
+      .map((img) => ({
         url: img.src || '',
         alt: img.alt || '',
         width: img.naturalWidth || 0,
         height: img.naturalHeight || 0,
-      })).filter((img) => img.url && img.url.includes('/backend-api/estuary/content?id=file_'));
-      return images;
-    }
-    return [];
+      }));
   })()`;
 }
 
@@ -90,6 +127,48 @@ export async function readAssistantGeneratedImages(
   return dedupeImages(normalized);
 }
 
+async function readAssistantGeneratedImagesWithFallback(
+  Runtime: ChromeClient["Runtime"],
+  minTurnIndex?: number | null,
+): Promise<BrowserGeneratedImage[]> {
+  const filteredImages = await readAssistantGeneratedImages(
+    Runtime,
+    minTurnIndex ?? undefined,
+  ).catch(() => []);
+  if (
+    filteredImages.length > 0 ||
+    typeof minTurnIndex !== "number" ||
+    !Number.isFinite(minTurnIndex)
+  ) {
+    return filteredImages;
+  }
+
+  const [fallbackImages, fallbackSnapshot] = await Promise.all([
+    readAssistantGeneratedImages(Runtime).catch(() => []),
+    readAssistantSnapshot(Runtime).catch(() => null),
+  ]);
+  const fallbackTurnIndex =
+    typeof fallbackSnapshot?.turnIndex === "number" ? fallbackSnapshot.turnIndex : null;
+  const nearBoundary =
+    fallbackTurnIndex !== null && fallbackTurnIndex + 1 >= Math.floor(minTurnIndex);
+  return fallbackImages.length > 0 && nearBoundary ? fallbackImages : [];
+}
+
+function resolveGeneratedImageWaitTimeoutMs(waitTimeoutMs?: number): number {
+  const requestedTimeout =
+    typeof waitTimeoutMs === "number" && Number.isFinite(waitTimeoutMs)
+      ? waitTimeoutMs
+      : GENERATED_IMAGE_WAIT_MAX_MS;
+  return Math.max(
+    GENERATED_IMAGE_WAIT_MIN_MS,
+    Math.min(requestedTimeout, GENERATED_IMAGE_WAIT_MAX_MS),
+  );
+}
+
+export function resolveGeneratedImageWaitTimeoutMsForTest(waitTimeoutMs?: number): number {
+  return resolveGeneratedImageWaitTimeoutMs(waitTimeoutMs);
+}
+
 function contentTypeToExtension(contentType: string | null): string {
   const value = String(contentType ?? "").toLowerCase();
   if (value.includes("png")) return "png";
@@ -109,6 +188,28 @@ function resolveSiblingImagePath(basePath: string, index: number, extension: str
   }
   const suffix = ext ? `${stem}.${index + 1}${ext}` : `${stem}.${index + 1}.${extension}`;
   return path.join(dir, suffix);
+}
+
+function sanitizeGeneratedImageStem(value: string): string {
+  return value
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48);
+}
+
+function resolveDefaultGeneratedImagePath(
+  images: BrowserGeneratedImage[],
+  sessionId?: string,
+): string {
+  const primary = images[0];
+  const stemSource =
+    primary?.fileId || primary?.alt || primary?.url || `generated-${Date.now().toString(36)}`;
+  const stem = sanitizeGeneratedImageStem(stemSource) || `generated-${Date.now().toString(36)}`;
+  const baseDir = sessionId
+    ? resolveSessionArtifactsDir(sessionId)
+    : path.join(getOracleHomeDir(), ".temp");
+  return path.join(baseDir, `${stem}.png`);
 }
 
 async function buildCookieHeader(Network: ChromeClient["Network"]): Promise<string> {
@@ -166,15 +267,18 @@ export async function saveChatGptGeneratedImages(params: {
       const buffer = Buffer.from(await response.arrayBuffer());
       await fs.writeFile(targetPath, buffer);
       savedImages.push({
+        kind: "image",
         path: targetPath,
+        label: index === 0 ? "Generated image" : `Generated image ${index + 1}`,
+        mimeType: contentType ?? undefined,
+        sizeBytes: buffer.length,
+        sourceUrl: image.url,
         url: image.url,
         finalUrl: response.url,
         alt: image.alt,
         width: image.width,
         height: image.height,
         fileId: image.fileId,
-        contentType: contentType ?? undefined,
-        sizeBytes: buffer.length,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -190,5 +294,113 @@ export async function saveChatGptGeneratedImages(params: {
     imageCount: images.length,
     savedImages,
     errors,
+  };
+}
+
+export async function collectGeneratedImageArtifacts(params: {
+  Runtime: ChromeClient["Runtime"];
+  Network: ChromeClient["Network"];
+  logger?: BrowserLogger;
+  minTurnIndex?: number | null;
+  sessionId?: string;
+  generateImagePath?: string;
+  outputPath?: string;
+  answerText: string;
+  waitTimeoutMs?: number;
+}): Promise<{
+  generatedImages: BrowserGeneratedImage[];
+  savedImages: SavedBrowserImage[];
+  imageCount: number;
+  markdownSuffix: string;
+  answerText: string;
+}> {
+  const explicitTargetPath = params.generateImagePath ?? params.outputPath;
+  let generatedImages = await readAssistantGeneratedImagesWithFallback(
+    params.Runtime,
+    params.minTurnIndex ?? undefined,
+  );
+  let latestAnswerText = params.answerText;
+
+  if (explicitTargetPath && generatedImages.length === 0) {
+    const deadline = Date.now() + resolveGeneratedImageWaitTimeoutMs(params.waitTimeoutMs);
+    while (Date.now() < deadline) {
+      await delay(1500);
+      generatedImages = await readAssistantGeneratedImagesWithFallback(
+        params.Runtime,
+        params.minTurnIndex ?? undefined,
+      );
+      if (generatedImages.length > 0) {
+        break;
+      }
+      const latestSnapshot = await readAssistantSnapshot(
+        params.Runtime,
+        params.minTurnIndex ?? undefined,
+      ).catch(() => null);
+      const snapshotText =
+        typeof latestSnapshot?.text === "string" ? latestSnapshot.text.trim() : "";
+      if (snapshotText) {
+        latestAnswerText = snapshotText;
+      }
+    }
+  }
+
+  const imageCount = generatedImages.length;
+  if (explicitTargetPath && imageCount === 0) {
+    throw new Error(
+      `No images generated. Response text:\n${latestAnswerText || "(empty response)"}`,
+    );
+  }
+  if (imageCount === 0) {
+    return {
+      generatedImages,
+      savedImages: [],
+      imageCount,
+      markdownSuffix: "",
+      answerText: latestAnswerText,
+    };
+  }
+
+  const targetPath =
+    explicitTargetPath ?? resolveDefaultGeneratedImagePath(generatedImages, params.sessionId);
+  if (!explicitTargetPath) {
+    params.logger?.(`[browser] Auto-saving generated images to ${targetPath}`);
+  }
+
+  const saved = await saveChatGptGeneratedImages({
+    Network: params.Network,
+    images: generatedImages,
+    outputPath: targetPath,
+    logger: params.logger,
+  });
+  if (!saved.saved) {
+    const detail = saved.errors.length > 0 ? `\n${saved.errors.join("\n")}` : "";
+    if (explicitTargetPath) {
+      throw new Error(
+        `No images generated. Response text:\n${latestAnswerText || "(empty response)"}${detail}`,
+      );
+    }
+    params.logger?.(
+      `[browser] Auto-save for generated images failed; returning metadata only.${detail}`,
+    );
+    return {
+      generatedImages,
+      savedImages: [],
+      imageCount,
+      markdownSuffix: `\n\n*Generated ${imageCount} image(s).*`,
+      answerText: latestAnswerText,
+    };
+  }
+
+  const primaryPath = saved.savedImages[0]?.path ?? targetPath;
+  const suffix =
+    saved.savedImages.length > 1
+      ? `\n\n*Generated ${saved.imageCount} image(s). Saved ${saved.savedImages.length} file(s) starting at: ${primaryPath}*`
+      : `\n\n*Generated ${saved.imageCount} image(s). Saved to: ${primaryPath}*`;
+  return {
+    generatedImages,
+    savedImages: saved.savedImages,
+    imageCount: saved.imageCount,
+    markdownSuffix: suffix,
+    answerText: latestAnswerText,
   };
 }

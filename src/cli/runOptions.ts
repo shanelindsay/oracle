@@ -40,6 +40,7 @@ export function resolveRunOptionsFromConfig({
   env = process.env,
 }: ResolveRunOptionsInput): ResolvedRunOptions {
   const resolvedEngine = resolveEngineWithConfig({ engine, configEngine: userConfig?.engine, env });
+  const apiDisabled = env.ORACLE_DISABLE_API === "1" || userConfig?.disableApi === true;
   const browserRequested = engine === "browser";
   const browserConfigured = userConfig?.engine === "browser";
   const requestedModelList = Array.isArray(models) ? models : [];
@@ -52,7 +53,7 @@ export function resolveRunOptionsFromConfig({
     resolvedEngine === "browser" && normalizedRequestedModels.length === 0
       ? inferModelFromLabel(cliModelArg)
       : resolveApiModel(cliModelArg);
-  // Browser engine maps Pro/legacy aliases to the latest ChatGPT picker targets (GPT-5.5 / GPT-5.5 Pro).
+  // Browser engine maps Pro/legacy aliases to the latest ChatGPT picker targets.
   const resolvedModel =
     resolvedEngine === "browser" ? normalizeChatGptModelForBrowser(inferredModel) : inferredModel;
   const isCodex = resolvedModel.startsWith("gpt-5.1-codex");
@@ -87,6 +88,12 @@ export function resolveRunOptionsFromConfig({
     isCodex || isClaude || isGrok || isGeminiApiOnly || normalizedRequestedModels.length > 0
       ? "api"
       : resolvedEngine;
+  if (apiDisabled && fixedEngine === "api") {
+    throw new PromptValidationError(
+      "API mode is disabled on this machine. Use browser mode via /home/sl/vault/scripts/oracle-run.sh.",
+      { engine: fixedEngine, models: allModels },
+    );
+  }
 
   const promptWithSuffix =
     userConfig?.promptSuffix && userConfig.promptSuffix.trim().length > 0

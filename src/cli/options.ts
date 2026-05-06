@@ -80,6 +80,11 @@ export function collectModelList(value: string, previous: string[] = []): string
   return previous.concat(entries);
 }
 
+export function collectTextValues(value: string, previous: string[] = []): string[] {
+  const trimmed = value.trim();
+  return trimmed ? previous.concat(trimmed) : previous;
+}
+
 export function parseFloatOption(value: string): number {
   const parsed = Number.parseFloat(value);
   if (Number.isNaN(parsed)) {
@@ -207,7 +212,7 @@ export function resolveApiModel(modelValue: string): ModelName {
     return "grok-4.1";
   }
   if (normalized.includes("claude") && normalized.includes("sonnet")) {
-    return "claude-4.5-sonnet";
+    return "claude-4.6-sonnet";
   }
   if (normalized.includes("claude") && normalized.includes("opus")) {
     return "claude-4.1-opus";
@@ -225,7 +230,7 @@ export function resolveApiModel(modelValue: string): ModelName {
     return "gpt-5.4";
   }
   if (normalized === "claude" || normalized === "sonnet" || /(^|\b)sonnet(\b|$)/.test(normalized)) {
-    return "claude-4.5-sonnet";
+    return "claude-4.6-sonnet";
   }
   if (normalized === "opus" || normalized === "claude-4.1") {
     return "claude-4.1-opus";
@@ -283,7 +288,7 @@ export function inferModelFromLabel(modelValue: string): ModelName {
     return "grok-4.1";
   }
   if (normalized.includes("claude") && normalized.includes("sonnet")) {
-    return "claude-4.5-sonnet";
+    return "claude-4.6-sonnet";
   }
   if (normalized.includes("claude") && normalized.includes("opus")) {
     return "claude-4.1-opus";
@@ -302,6 +307,9 @@ export function inferModelFromLabel(modelValue: string): ModelName {
   }
   if (normalized.includes("classic")) {
     return "gpt-5-pro";
+  }
+  if (normalized.includes("thinking") && normalized.includes("heavy")) {
+    return "gpt-5.5";
   }
   if ((normalized.includes("5.5") || normalized.includes("5_5")) && normalized.includes("pro")) {
     return "gpt-5.5-pro";

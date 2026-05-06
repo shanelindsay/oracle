@@ -14,7 +14,7 @@ export type KnownModelName =
   | "gpt-5.2-pro"
   | "gemini-3.1-pro"
   | "gemini-3-pro"
-  | "claude-4.5-sonnet"
+  | "claude-4.6-sonnet"
   | "claude-4.1-opus"
   | "grok-4.1";
 
@@ -27,7 +27,7 @@ export type ProModelName =
   | "gpt-5.1-pro"
   | "gpt-5-pro"
   | "gpt-5.2-pro"
-  | "claude-4.5-sonnet"
+  | "claude-4.6-sonnet"
   | "claude-4.1-opus";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
@@ -166,13 +166,18 @@ export interface RunOracleOptions {
   browserAttachments?: "auto" | "never" | "always";
   browserInlineFiles?: boolean;
   browserBundleFiles?: boolean;
+  /** Browser image generation output path. */
+  generateImage?: string;
+  /** Optional output path used by browser image operations. */
+  outputPath?: string;
+  /**
+   * Browser-only: submit these prompts sequentially after the initial answer in
+   * the same ChatGPT conversation.
+   */
+  browserFollowUps?: string[];
   background?: boolean;
   /** Optional absolute path to save only the assistant's final text output. */
   writeOutputPath?: string;
-  /** Browser/Gemini image generation output path. For browser chat surfaces, extra images save alongside this file. */
-  generateImage?: string;
-  /** Optional output path used by edit/image workflows. */
-  outputPath?: string;
   /** Number of seconds to wait before timing out, or 'auto' to use model defaults. */
   timeoutSeconds?: number | "auto";
   /** Override HTTP client timeout (milliseconds). */

@@ -11,7 +11,11 @@ import {
   parseDuration,
 } from "../browserMode.js";
 import { normalizeBrowserModelStrategy } from "../browser/modelStrategy.js";
-import type { BrowserModelStrategy } from "../browser/types.js";
+import type {
+  BrowserArchiveMode,
+  BrowserModelStrategy,
+  BrowserResearchMode,
+} from "../browser/types.js";
 import type { CookieParam } from "../browser/types.js";
 import { getOracleHomeDir } from "../oracleHome.js";
 
@@ -26,6 +30,7 @@ const DEFAULT_CHROME_PROFILE = "Default";
 const BROWSER_MODEL_LABELS: [ModelName, string][] = [
   // Most specific first (e.g., "gpt-5.2-thinking" before "gpt-5.2")
   ["gpt-5.5-pro", "GPT-5.5 Pro"],
+  ["gpt-5.5", "Thinking 5.5"],
   ["gpt-5.4-pro", "GPT-5.4 Pro"],
   ["gpt-5.2-thinking", "GPT-5.2 Thinking"],
   ["gpt-5.2-instant", "GPT-5.2 Instant"],
@@ -33,7 +38,6 @@ const BROWSER_MODEL_LABELS: [ModelName, string][] = [
   ["gpt-5.1-pro", "GPT-5.5 Pro"],
   ["gpt-5-pro", "GPT-5.5 Pro"],
   // Base models last (least specific)
-  ["gpt-5.5", "Thinking 5.5"],
   ["gpt-5.4", "Thinking 5.4"],
   ["gpt-5.2", "GPT-5.2"], // Selects "Auto" in ChatGPT UI
   ["gpt-5.1", "GPT-5.2"], // Legacy alias → Auto
@@ -45,6 +49,7 @@ export interface BrowserFlagOptions {
   browserChromeProfile?: string;
   browserChromePath?: string;
   browserCookiePath?: string;
+  browserAttachRunning?: boolean;
   browserTab?: string;
   chatgptUrl?: string;
   browserUrl?: string;
@@ -54,6 +59,7 @@ export interface BrowserFlagOptions {
   browserRecheckTimeout?: string;
   browserReuseWait?: string;
   browserProfileLockTimeout?: string;
+  browserMaxConcurrentTabs?: string;
   browserAutoReattachDelay?: string;
   browserAutoReattachInterval?: string;
   browserAutoReattachTimeout?: string;
@@ -69,6 +75,8 @@ export interface BrowserFlagOptions {
   browserManualLoginProfileDir?: string | null;
   /** Thinking time intensity: 'light', 'standard', 'extended', 'heavy' */
   browserThinkingTime?: ThinkingTimeLevel;
+  browserResearch?: BrowserResearchMode;
+  browserArchive?: BrowserArchiveMode;
   browserModelLabel?: string;
   browserModelStrategy?: BrowserModelStrategy;
   browserAllowCookieErrors?: boolean;
@@ -85,21 +93,17 @@ export function normalizeChatGptModelForBrowser(model: ModelName): ModelName {
     return model;
   }
 
-  if (normalized === "gpt-5.5-pro" || normalized === "gpt-5.5") {
-    return normalized;
-  }
-
-  if (normalized === "gpt-5.4-pro" || normalized === "gpt-5.4") {
+  if (
+    normalized === "gpt-5.5-pro" ||
+    normalized === "gpt-5.5" ||
+    normalized === "gpt-5.4-pro" ||
+    normalized === "gpt-5.4"
+  ) {
     return normalized;
   }
 
   // Pro variants: resolve to the latest Pro model in ChatGPT.
-  if (
-    normalized === "gpt-5-pro" ||
-    normalized === "gpt-5.1-pro" ||
-    normalized === "gpt-5.2-pro" ||
-    normalized === "gpt-5.4-pro"
-  ) {
+  if (normalized === "gpt-5-pro" || normalized === "gpt-5.1-pro" || normalized === "gpt-5.2-pro") {
     return "gpt-5.5-pro";
   }
 
@@ -145,6 +149,11 @@ export async function buildBrowserConfig(
   if (options.remoteChrome) {
     remoteChrome = parseRemoteChromeTarget(options.remoteChrome);
   }
+  const attachRunning = options.browserAttachRunning === true;
+  validateAttachRunningOptions(options, {
+    attachRunning,
+    hasInlineCookies: Boolean(inline?.cookies),
+  });
   const rawUrl = options.chatgptUrl ?? options.browserUrl;
   const url = rawUrl ? normalizeChatgptUrl(rawUrl, CHATGPT_URL) : undefined;
 
@@ -170,6 +179,7 @@ export async function buildBrowserConfig(
     chromeProfile: options.browserChromeProfile ?? DEFAULT_CHROME_PROFILE,
     chromePath: options.browserChromePath ?? null,
     chromeCookiePath: options.browserCookiePath ?? null,
+    attachRunning,
     url,
     debugPort: selectBrowserPort(options),
     timeoutMs: options.browserTimeout
@@ -190,6 +200,7 @@ export async function buildBrowserConfig(
     profileLockTimeoutMs: options.browserProfileLockTimeout
       ? parseDuration(options.browserProfileLockTimeout, 0)
       : undefined,
+    maxConcurrentTabs: parseMaxConcurrentTabs(options.browserMaxConcurrentTabs),
     autoReattachDelayMs: options.browserAutoReattachDelay
       ? parseDuration(options.browserAutoReattachDelay, 0)
       : undefined,
@@ -219,7 +230,43 @@ export async function buildBrowserConfig(
     remoteChrome,
     browserTabRef: options.browserTab ?? undefined,
     thinkingTime: options.browserThinkingTime,
+    researchMode: options.browserResearch === "deep" ? "deep" : "off",
+    archiveConversations: options.browserArchive,
   };
+}
+
+function validateAttachRunningOptions(
+  options: BrowserFlagOptions,
+  {
+    attachRunning,
+    hasInlineCookies,
+  }: {
+    attachRunning: boolean;
+    hasInlineCookies: boolean;
+  },
+): void {
+  if (!attachRunning) {
+    return;
+  }
+  const conflicts = [
+    options.browserChromeProfile ? "--browser-chrome-profile" : null,
+    options.browserCookiePath ? "--browser-cookie-path" : null,
+    options.browserNoCookieSync ? "--browser-no-cookie-sync" : null,
+    options.browserHideWindow ? "--browser-hide-window" : null,
+    options.browserKeepBrowser ? "--browser-keep-browser" : null,
+    options.browserManualLogin ? "--browser-manual-login" : null,
+    options.browserManualLoginProfileDir ? "--browser-manual-login-profile-dir" : null,
+    hasInlineCookies ? "--browser-inline-cookies/--browser-inline-cookies-file" : null,
+    options.browserPort != null || options.browserDebugPort != null
+      ? "--browser-port/--browser-debug-port"
+      : null,
+  ].filter((value): value is string => Boolean(value));
+
+  if (conflicts.length > 0) {
+    throw new Error(
+      `--browser-attach-running cannot be combined with ${conflicts.join(", ")} because attach mode reuses an already-running browser instead of launching and configuring its own Chrome instance.`,
+    );
+  }
 }
 
 function selectBrowserPort(options: BrowserFlagOptions): number | null {
@@ -229,6 +276,15 @@ function selectBrowserPort(options: BrowserFlagOptions): number | null {
     throw new Error(`Invalid browser port: ${candidate}. Expected a number between 1 and 65535.`);
   }
   return candidate;
+}
+
+function parseMaxConcurrentTabs(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid browser max concurrent tabs: ${raw}. Expected a positive integer.`);
+  }
+  return Math.trunc(value);
 }
 
 export function mapModelToBrowserLabel(model: ModelName): string {

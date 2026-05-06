@@ -148,7 +148,7 @@ export function toTransportError(error: unknown, model?: string): OracleTranspor
     ) {
       return new OracleTransportError(
         "model-unavailable",
-        `${model} is not available on this API base/key. Try gpt-5-pro or gpt-5.5, or switch to the browser engine.`,
+        `${model} is not available on this API base/key. Try gpt-5.5, gpt-5-pro, or switch to the browser engine.`,
         apiError,
       );
     }

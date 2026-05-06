@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import kleur from "kleur";
+import fs from "node:fs/promises";
 import type {
   SessionMetadata,
   SessionTransportMetadata,
@@ -12,6 +13,11 @@ import { sessionStore, wait } from "../sessionStore.js";
 import { formatTokenCount, formatTokenValue } from "../oracle/runUtils.js";
 import type { BrowserLogger } from "../browser/types.js";
 import { resumeBrowserSession } from "../browser/reattach.js";
+import {
+  appendArtifacts,
+  saveBrowserTranscriptArtifact,
+  saveDeepResearchReportArtifact,
+} from "../browser/artifacts.js";
 import { estimateTokenCount } from "../browser/utils.js";
 import {
   formatSessionTableHeader,
@@ -43,6 +49,82 @@ function isProcessAlive(pid?: number): boolean {
     }
     return true;
   }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isDeepResearchBrowserSession(metadata: SessionMetadata): boolean {
+  return metadata.mode === "browser" && metadata.browser?.config?.researchMode === "deep";
+}
+
+function isDeepResearchPlaceholderCapture(metadata: SessionMetadata, logText: string): boolean {
+  const answer = trimBeforeFirstAnswer(logText)
+    .replace(/^Answer:\s*/i, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  const isToolOnly =
+    answer === "called tool" ||
+    answer === "used tool" ||
+    answer === "użyto narzędzia" ||
+    answer === "narzędzie wywołane";
+  const modelUsage = metadata.models?.find((run) => run.model === metadata.model)?.usage;
+  const outputTokens = metadata.usage?.outputTokens ?? modelUsage?.outputTokens;
+  return isToolOnly && (outputTokens == null || outputTokens <= 8);
+}
+
+async function writeReattachAnswer(
+  sessionId: string,
+  result: { answerText: string; answerMarkdown: string },
+  replaceExistingLog: boolean,
+): Promise<void> {
+  const body = result.answerMarkdown || result.answerText;
+  if (replaceExistingLog) {
+    const paths = await sessionStore.getPaths(sessionId);
+    await fs.writeFile(
+      paths.log,
+      `[reattach] replaced incomplete Deep Research capture from existing Chrome tab\nAnswer:\n${body}\n`,
+      "utf8",
+    );
+    return;
+  }
+  const logWriter = sessionStore.createLogWriter(sessionId);
+  logWriter.logLine("[reattach] captured assistant response from existing Chrome tab");
+  logWriter.logLine("Answer:");
+  logWriter.logLine(body);
+  logWriter.stream.end();
+}
+
+async function saveReattachBrowserArtifacts(
+  sessionId: string,
+  metadata: SessionMetadata,
+  result: { answerText: string; answerMarkdown: string },
+): Promise<SessionMetadata["artifacts"]> {
+  const body = result.answerMarkdown || result.answerText;
+  const conversationUrl = metadata.browser?.runtime?.tabUrl;
+  const logger = ((message: string) => console.log(dim(message))) as BrowserLogger;
+  const reportArtifact = isDeepResearchBrowserSession(metadata)
+    ? await saveDeepResearchReportArtifact({
+        sessionId,
+        reportMarkdown: body,
+        conversationUrl,
+        logger,
+      }).catch(() => null)
+    : null;
+  const prompt = (await readStoredPrompt(sessionId)) ?? metadata.promptPreview ?? "";
+  const transcriptArtifact = await saveBrowserTranscriptArtifact({
+    sessionId,
+    prompt,
+    answerMarkdown: body,
+    conversationUrl,
+    artifacts: appendArtifacts(undefined, [reportArtifact]),
+    logger,
+  }).catch(() => null);
+  return appendArtifacts(metadata.artifacts, [reportArtifact, transcriptArtifact]);
 }
 
 export interface ShowStatusOptions {
@@ -159,16 +241,34 @@ export async function attachSession(
   const controllerAlive = isProcessAlive(runtime?.controllerPid);
 
   const hasChromeDisconnect = metadata.response?.incompleteReason === "chrome-disconnected";
+  const hasIncompleteCapture = metadata.response?.incompleteReason === "incomplete-capture";
   const statusAllowsReattach =
-    metadata.status === "running" || (metadata.status === "error" && hasChromeDisconnect);
+    metadata.status === "running" ||
+    (metadata.status === "error" && (hasChromeDisconnect || hasIncompleteCapture));
   const hasFallbackSessionInfo = Boolean(
-    runtime?.chromePort || runtime?.tabUrl || runtime?.conversationId,
+    runtime?.chromePort ||
+    runtime?.chromeBrowserWSEndpoint ||
+    runtime?.chromeProfileRoot ||
+    runtime?.tabUrl ||
+    runtime?.conversationId,
   );
+  const deepResearchPlaceholderCapture =
+    isDeepResearchBrowserSession(metadata) &&
+    hasFallbackSessionInfo &&
+    isDeepResearchPlaceholderCapture(
+      metadata,
+      await sessionStore.readLog(sessionId).catch(() => ""),
+    );
+  const completedDeepResearchPlaceholder =
+    metadata.status === "completed" && deepResearchPlaceholderCapture;
   const canReattach =
-    statusAllowsReattach &&
+    (statusAllowsReattach || completedDeepResearchPlaceholder) &&
     metadata.mode === "browser" &&
     hasFallbackSessionInfo &&
-    (hasChromeDisconnect || (runtime?.controllerPid && !controllerAlive));
+    (hasChromeDisconnect ||
+      hasIncompleteCapture ||
+      completedDeepResearchPlaceholder ||
+      (runtime?.controllerPid && !controllerAlive));
 
   if (canReattach) {
     const portInfo = runtime?.chromePort ? `port ${runtime.chromePort}` : "unknown port";
@@ -190,18 +290,16 @@ export async function attachSession(
           }) as unknown as BrowserLogger,
           { verbose: true },
         ),
-        {
-          promptPreview: metadata.promptPreview,
-          generateImagePath: metadata.options?.generateImage,
-          outputPath: metadata.options?.outputPath,
-        },
+        { promptPreview: metadata.promptPreview },
       );
       const outputTokens = estimateTokenCount(result.answerMarkdown);
-      const logWriter = sessionStore.createLogWriter(sessionId);
-      logWriter.logLine("[reattach] captured assistant response from existing Chrome tab");
-      logWriter.logLine("Answer:");
-      logWriter.logLine(result.answerMarkdown || result.answerText);
-      logWriter.stream.end();
+      const artifacts = await saveReattachBrowserArtifacts(sessionId, metadata, result);
+      await writeReattachAnswer(
+        sessionId,
+        result,
+        completedDeepResearchPlaceholder ||
+          (hasIncompleteCapture && deepResearchPlaceholderCapture),
+      );
       if (metadata.model) {
         await sessionStore.updateModelRun(metadata.id, metadata.model, {
           status: "completed",
@@ -223,10 +321,12 @@ export async function attachSession(
           reasoningTokens: 0,
           totalTokens: outputTokens,
         },
+        errorMessage: undefined,
         browser: {
           config: metadata.browser?.config,
           runtime,
         },
+        artifacts,
         response: { status: "completed" },
         error: undefined,
         transport: undefined,
@@ -236,6 +336,28 @@ export async function attachSession(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.log(chalk.red(`Reattach failed: ${message}`));
+      if (completedDeepResearchPlaceholder) {
+        if (metadata.model) {
+          await sessionStore.updateModelRun(metadata.id, metadata.model, {
+            status: "error",
+            response: { status: "incomplete", incompleteReason: "incomplete-capture" },
+            error: {
+              category: "browser-automation",
+              message: `Deep Research capture incomplete: ${message}`,
+            },
+          });
+        }
+        await sessionStore.updateSession(sessionId, {
+          status: "error",
+          errorMessage: `Deep Research capture incomplete: ${message}`,
+          response: { status: "incomplete", incompleteReason: "incomplete-capture" },
+          error: {
+            category: "browser-automation",
+            message: `Deep Research capture incomplete: ${message}`,
+          },
+        });
+        metadata = (await sessionStore.readSession(sessionId)) ?? metadata;
+      }
     }
   }
   if (!options?.suppressMetadata) {
@@ -259,6 +381,14 @@ export async function attachSession(
       }
     } else if (metadata.model) {
       console.log(`Model: ${metadata.model}`);
+    }
+    if (metadata.artifacts && metadata.artifacts.length > 0) {
+      console.log("Artifacts:");
+      for (const artifact of metadata.artifacts) {
+        const label = artifact.label ?? artifact.kind;
+        const size = artifact.sizeBytes ? ` (${formatBytes(artifact.sizeBytes)})` : "";
+        console.log(`- ${chalk.cyan(label)} — ${artifact.path}${size}`);
+      }
     }
     const responseSummary = formatResponseMetadata(metadata.response);
     if (responseSummary) {
@@ -510,6 +640,17 @@ export function trimBeforeFirstAnswer(logText: string): string {
   const index = logText.indexOf(marker);
   if (index === -1) {
     return logText;
+  }
+  const fromFirstAnswer = logText.slice(index);
+  if (
+    /^Answer:\s*(called tool|used tool|użyto narzędzia|narzędzie wywołane)\s*\n\[reattach\]/i.test(
+      fromFirstAnswer,
+    )
+  ) {
+    const laterIndex = logText.lastIndexOf(marker);
+    if (laterIndex > index) {
+      return logText.slice(laterIndex);
+    }
   }
   return logText.slice(index);
 }

@@ -11,7 +11,7 @@ export const PRO_MODELS = new Set<ProModelName>([
   "gpt-5.1-pro",
   "gpt-5-pro",
   "gpt-5.2-pro",
-  "claude-4.5-sonnet",
+  "claude-4.6-sonnet",
   "claude-4.1-opus",
 ]);
 
@@ -23,10 +23,21 @@ export const MODEL_CONFIGS: Record<KnownModelName, ModelConfig> = {
     model: "gpt-5.5-pro",
     provider: "openai",
     tokenizer: countTokensGpt5Pro as TokenizerFn,
-    inputLimit: 196000,
+    inputLimit: 1_050_000,
     pricing: {
       inputPerToken: 30 / 1_000_000,
       outputPerToken: 180 / 1_000_000,
+    },
+    reasoning: { effort: "xhigh" },
+  },
+  "gpt-5.5": {
+    model: "gpt-5.5",
+    provider: "openai",
+    tokenizer: countTokensGpt5 as TokenizerFn,
+    inputLimit: 1_050_000,
+    pricing: {
+      inputPerToken: 5 / 1_000_000,
+      outputPerToken: 30 / 1_000_000,
     },
     reasoning: { effort: "xhigh" },
   },
@@ -74,17 +85,6 @@ export const MODEL_CONFIGS: Record<KnownModelName, ModelConfig> = {
       outputPerToken: 10 / 1_000_000,
     },
     reasoning: { effort: "high" },
-  },
-  "gpt-5.5": {
-    model: "gpt-5.5",
-    provider: "openai",
-    tokenizer: countTokensGpt5 as TokenizerFn,
-    inputLimit: 196000,
-    pricing: {
-      inputPerToken: 2.5 / 1_000_000,
-      outputPerToken: 15 / 1_000_000,
-    },
-    reasoning: { effort: "xhigh" },
   },
   "gpt-5.4": {
     model: "gpt-5.4",
@@ -169,9 +169,9 @@ export const MODEL_CONFIGS: Record<KnownModelName, ModelConfig> = {
     supportsBackground: false,
     supportsSearch: true,
   },
-  "claude-4.5-sonnet": {
-    model: "claude-4.5-sonnet",
-    apiModel: "claude-sonnet-4-5",
+  "claude-4.6-sonnet": {
+    model: "claude-4.6-sonnet",
+    apiModel: "claude-sonnet-4-6",
     provider: "anthropic",
     tokenizer: countTokensAnthropic,
     inputLimit: 200000,
