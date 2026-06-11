@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { assembleBrowserPrompt } from "../../src/browser/prompt.js";
@@ -20,6 +21,9 @@ function buildOptions(overrides: Partial<RunOracleOptions> = {}): RunOracleOptio
     system: overrides.system,
     browserAttachments: overrides.browserAttachments ?? "auto",
     browserInlineFiles: overrides.browserInlineFiles,
+    maxFileSizeBytes: overrides.maxFileSizeBytes,
+    browserBundleFiles: overrides.browserBundleFiles,
+    browserBundleFormat: overrides.browserBundleFormat,
   } as RunOracleOptions;
 }
 
@@ -33,12 +37,16 @@ describe("assembleBrowserPrompt", () => {
     expect(result.markdown).toContain("[SYSTEM]");
     expect(result.markdown).toContain("[USER]");
     expect(result.markdown).toContain("### File: a.txt");
+    expect(result.markdown).toContain("Lines: 1-1");
+    expect(result.markdown).toContain('1 | console.log("hi")');
     expect(result.markdown).toContain("```");
     expect(result.composerText).not.toContain(DEFAULT_SYSTEM_PROMPT);
     expect(result.composerText).toContain("Explain the bug");
     expect(result.composerText).not.toContain("[SYSTEM]");
     expect(result.composerText).not.toContain("[USER]");
     expect(result.composerText).toContain("### File: a.txt");
+    expect(result.composerText).toContain("Lines: 1-1");
+    expect(result.composerText).toContain('1 | console.log("hi")');
     expect(result.estimatedInputTokens).toBeGreaterThan(0);
     expect(result.attachments).toEqual([]);
     expect(result.inlineFileCount).toBe(1);
@@ -96,9 +104,15 @@ describe("assembleBrowserPrompt", () => {
       file: ["a.txt"],
       browserAttachments: "always",
     });
+    const tokenizedContents: string[] = [];
     const result = await assembleBrowserPrompt(options, {
       cwd: "/repo",
       readFilesImpl: async () => [{ path: "/repo/a.txt", content: "tiny" }],
+      tokenizeImpl: (messages) => {
+        const typed = messages as Array<{ content: string }>;
+        tokenizedContents.push(...typed.map((message) => message.content));
+        return fastTokenizer(messages);
+      },
     });
     expect(result.attachmentMode).toBe("upload");
     expect(result.attachments).toEqual([
@@ -106,6 +120,8 @@ describe("assembleBrowserPrompt", () => {
     ]);
     expect(result.composerText).toBe("Explain the bug");
     expect(result.composerText).not.toContain("### File: a.txt");
+    expect(tokenizedContents).toContain("### File: a.txt\n```\ntiny\n```");
+    expect(tokenizedContents.some((content) => content.includes("1 | tiny"))).toBe(false);
     expect(result.fallback).toBeNull();
   });
 
@@ -146,6 +162,21 @@ describe("assembleBrowserPrompt", () => {
     expect(result.composerText).toContain("### File: docs/two.md");
     expect(result.attachments).toEqual([]);
     expect(result.inlineFileCount).toBe(2);
+  });
+
+  test("passes maxFileSizeBytes to file reading", async () => {
+    const options = buildOptions({ file: ["big.txt"], maxFileSizeBytes: 2_000_000 });
+    let observedMaxFileSizeBytes: number | undefined;
+
+    await assembleBrowserPrompt(options, {
+      cwd: "/repo",
+      readFilesImpl: async (_paths, readOptions) => {
+        observedMaxFileSizeBytes = readOptions?.maxFileSizeBytes;
+        return [{ path: "/repo/big.txt", content: "large enough" }];
+      },
+    });
+
+    expect(observedMaxFileSizeBytes).toBe(2_000_000);
   });
 
   test("inlines files when browserInlineFiles enabled", async () => {
@@ -196,6 +227,7 @@ describe("assembleBrowserPrompt", () => {
   test("bundles attachments when more than 10 files", async () => {
     const fileNames = Array.from({ length: 11 }, (_, i) => `file${i + 1}.txt`);
     const options = buildOptions({ file: fileNames, browserAttachments: "always" });
+    const tokenizedContents: string[] = [];
     const result = await assembleBrowserPrompt(options, {
       cwd: "/repo",
       readFilesImpl: async (paths) =>
@@ -203,14 +235,72 @@ describe("assembleBrowserPrompt", () => {
           path: path.resolve("/repo", entry),
           content: `content for ${entry}`,
         })),
+      tokenizeImpl: (messages) => {
+        const typed = messages as Array<{ content: string }>;
+        tokenizedContents.push(...typed.map((message) => message.content));
+        return fastTokenizer(messages);
+      },
     });
 
     expect(result.attachments).toHaveLength(1);
     expect(result.attachments[0]?.displayPath).toMatch(/attachments-bundle\.txt$/);
+    expect(result.attachments[0]?.generatedBundle).toBe(true);
+    const bundleText = await fs.readFile(result.attachments[0]!.path, "utf8");
+    expect(bundleText).toContain("### File: file1.txt");
+    expect(bundleText).toContain("Lines: 1-1");
+    expect(bundleText).toContain("1 | content for file1.txt");
+    expect(tokenizedContents.some((content) => content.includes("1 | content for file1.txt"))).toBe(
+      true,
+    );
     expect(result.inlineFileCount).toBe(0);
     expect(result.bundled).toEqual({
       originalCount: 11,
       bundlePath: result.attachments[0]?.displayPath,
+      format: "text",
     });
+  });
+
+  test("supports opt-in ZIP bundles for browser uploads", async () => {
+    const options = buildOptions({
+      file: ["src/a.ts", "src/b.ts"],
+      browserAttachments: "always",
+      browserBundleFiles: true,
+      browserBundleFormat: "zip",
+    });
+    const tokenizedContents: string[] = [];
+    const result = await assembleBrowserPrompt(options, {
+      cwd: "/repo",
+      readFilesImpl: async (paths) =>
+        paths.map((entry) => ({
+          path: path.resolve("/repo", entry),
+          content: `content for ${entry}`,
+        })),
+      tokenizeImpl: (messages) => {
+        const typed = messages as Array<{ content: string }>;
+        tokenizedContents.push(...typed.map((message) => message.content));
+        return fastTokenizer(messages);
+      },
+    });
+
+    expect(result.attachments).toHaveLength(1);
+    expect(result.attachments[0]?.displayPath).toMatch(/attachments-bundle\.zip$/);
+    expect(result.attachments[0]?.generatedBundle).toBe(true);
+    expect(result.bundled).toEqual({
+      originalCount: 2,
+      bundlePath: result.attachments[0]?.displayPath,
+      format: "zip",
+    });
+    const zipBytes = await fs.readFile(result.attachments[0]!.path);
+    expect(zipBytes.subarray(0, 4).toString("hex")).toBe("504b0304");
+    expect(zipBytes.toString("utf8")).toContain("src/a.ts");
+    expect(zipBytes.toString("utf8")).toContain("src/b.ts");
+    expect(zipBytes.toString("utf8")).toContain("content for src/a.ts");
+    expect(zipBytes.toString("utf8")).not.toContain("1 | content for src/a.ts");
+    expect(tokenizedContents.some((content) => content.includes("content for src/a.ts"))).toBe(
+      true,
+    );
+    expect(tokenizedContents.some((content) => content.includes("1 | content for src/a.ts"))).toBe(
+      false,
+    );
   });
 });

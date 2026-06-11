@@ -15,7 +15,7 @@ describe("buildBrowserConfig", () => {
       headless: undefined,
       keepBrowser: undefined,
       hideWindow: undefined,
-      desiredModel: "GPT-5.5 Pro",
+      desiredModel: "Pro",
       debug: undefined,
       allowCookieErrors: true,
       researchMode: "off",
@@ -26,6 +26,11 @@ describe("buildBrowserConfig", () => {
   test("maps gpt-5.4 browser runs to Thinking 5.4", async () => {
     const config = await buildBrowserConfig({ model: "gpt-5.4" });
     expect(config.desiredModel).toBe("Thinking 5.4");
+  });
+
+  test("keeps version signal for gpt-5.5 Instant browser runs", async () => {
+    const config = await buildBrowserConfig({ model: "gpt-5.5-instant" });
+    expect(config.desiredModel).toBe("GPT-5.5 Instant");
   });
 
   test("sets model strategy when provided", async () => {
@@ -61,6 +66,7 @@ describe("buildBrowserConfig", () => {
       browserUrl: "https://chat.example.com",
       browserTimeout: "120s",
       browserInputTimeout: "5s",
+      browserAttachmentTimeout: "2m",
       browserProfileLockTimeout: "2m",
       browserMaxConcurrentTabs: "5",
       browserCookieWait: "4s",
@@ -78,6 +84,7 @@ describe("buildBrowserConfig", () => {
       url: "https://chat.example.com/",
       timeoutMs: 120_000,
       inputTimeoutMs: 5_000,
+      attachmentTimeoutMs: 120_000,
       profileLockTimeoutMs: 120_000,
       maxConcurrentTabs: 5,
       cookieSyncWaitMs: 4_000,
@@ -96,7 +103,7 @@ describe("buildBrowserConfig", () => {
       model: "gpt-5.2-pro",
       browserModelLabel: "Instant",
     });
-    expect(config.desiredModel).toBe("GPT-5.5 Pro");
+    expect(config.desiredModel).toBe("Pro");
   });
 
   test("rejects invalid browser max concurrent tabs", async () => {
@@ -116,11 +123,20 @@ describe("buildBrowserConfig", () => {
     expect(config.desiredModel).toBe("GPT-5.2");
   });
 
-  test("maps thinking Gemini model to thinking label", async () => {
+  test("maps legacy Gemini Pro to current Pro label", async () => {
     const config = await buildBrowserConfig({
       model: "gemini-3-pro",
     });
-    expect(config.desiredModel).toBe("Gemini 3 Pro");
+    expect(config.desiredModel).toBe("Gemini 3.1 Pro");
+  });
+
+  test.each([
+    ["gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite"],
+    ["gemini-3.5-flash", "Gemini 3.5 Flash"],
+    ["gemini-3.1-pro", "Gemini 3.1 Pro"],
+  ])("maps current Gemini model %s to %s", async (model, expected) => {
+    const config = await buildBrowserConfig({ model });
+    expect(config.desiredModel).toBe(expected);
   });
 
   test("maps deep-think Gemini model to deep-think label", async () => {
@@ -239,13 +255,14 @@ describe("buildBrowserConfig", () => {
     ).rejects.toThrow(/http/i);
   });
 
-  test("rejects temporary chat URLs when targeting Pro", async () => {
-    await expect(
-      buildBrowserConfig({
-        model: "gpt-5.2-pro",
-        chatgptUrl: "https://chatgpt.com/?temporary-chat=true",
-      }),
-    ).rejects.toThrow(/Temporary Chat/i);
+  test("allows temporary chat URLs when targeting Pro", async () => {
+    const config = await buildBrowserConfig({
+      model: "gpt-5.5-pro",
+      chatgptUrl: "https://chatgpt.com/?temporary-chat=true",
+    });
+    expect(config.url).toBe("https://chatgpt.com/?temporary-chat=true");
+    expect(config.desiredModel).toBe("Pro");
+    expect(config.modelStrategy).toBe("select");
   });
 
   test("allows temporary chat URLs when model strategy keeps current selection", async () => {
@@ -305,13 +322,14 @@ describe("buildBrowserConfig", () => {
 
 describe("resolveBrowserModelLabel", () => {
   test("returns canonical ChatGPT label when CLI value matches API model", () => {
-    expect(resolveBrowserModelLabel("gpt-5.5-pro", "gpt-5.5-pro")).toBe("GPT-5.5 Pro");
+    expect(resolveBrowserModelLabel("gpt-5.5-pro", "gpt-5.5-pro")).toBe("Pro");
+    expect(resolveBrowserModelLabel("gpt-5.5-instant", "gpt-5.5-instant")).toBe("GPT-5.5 Instant");
     expect(resolveBrowserModelLabel("gpt-5.5", "gpt-5.5")).toBe("Thinking 5.5");
-    expect(resolveBrowserModelLabel("gpt-5.4-pro", "gpt-5.4-pro")).toBe("GPT-5.4 Pro");
+    expect(resolveBrowserModelLabel("gpt-5.4-pro", "gpt-5.4-pro")).toBe("Pro");
     expect(resolveBrowserModelLabel("gpt-5.4", "gpt-5.4")).toBe("Thinking 5.4");
-    expect(resolveBrowserModelLabel("gpt-5-pro", "gpt-5-pro")).toBe("GPT-5.5 Pro");
-    expect(resolveBrowserModelLabel("gpt-5.2-pro", "gpt-5.2-pro")).toBe("GPT-5.5 Pro");
-    expect(resolveBrowserModelLabel("gpt-5.1-pro", "gpt-5.1-pro")).toBe("GPT-5.5 Pro");
+    expect(resolveBrowserModelLabel("gpt-5-pro", "gpt-5-pro")).toBe("Pro");
+    expect(resolveBrowserModelLabel("gpt-5.2-pro", "gpt-5.2-pro")).toBe("Pro");
+    expect(resolveBrowserModelLabel("gpt-5.1-pro", "gpt-5.1-pro")).toBe("Pro");
     expect(resolveBrowserModelLabel("GPT-5.1", "gpt-5.1")).toBe("GPT-5.2");
   });
 
@@ -324,7 +342,7 @@ describe("resolveBrowserModelLabel", () => {
   });
 
   test("supports undefined or whitespace-only input", () => {
-    expect(resolveBrowserModelLabel(undefined, "gpt-5.2-pro")).toBe("GPT-5.5 Pro");
+    expect(resolveBrowserModelLabel(undefined, "gpt-5.2-pro")).toBe("Pro");
     expect(resolveBrowserModelLabel("   ", "gpt-5.1")).toBe("GPT-5.2");
   });
 

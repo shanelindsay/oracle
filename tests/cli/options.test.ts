@@ -11,6 +11,7 @@ import {
   inferModelFromLabel,
   normalizeModelOption,
   parseHeartbeatOption,
+  parseTimeoutOption,
   mergePathLikeOptions,
   dedupePathInputs,
 } from "../../src/cli/options.ts";
@@ -149,6 +150,25 @@ describe("parseHeartbeatOption", () => {
   });
 });
 
+describe("parseTimeoutOption", () => {
+  test("keeps bare numbers as seconds", () => {
+    expect(parseTimeoutOption("10")).toBe(10);
+    expect(parseTimeoutOption("1.5")).toBe(1.5);
+  });
+
+  test("accepts duration units", () => {
+    expect(parseTimeoutOption("10m")).toBe(600);
+    expect(parseTimeoutOption("2h")).toBe(7200);
+    expect(parseTimeoutOption("90s")).toBe(90);
+  });
+
+  test("accepts auto and rejects invalid values", () => {
+    expect(parseTimeoutOption("auto")).toBe("auto");
+    expect(() => parseTimeoutOption("nope")).toThrow(InvalidArgumentError);
+    expect(() => parseTimeoutOption("0")).toThrow(InvalidArgumentError);
+  });
+});
+
 describe("parseSearchOption", () => {
   test("accepts on/off variants", () => {
     expect(parseSearchOption("on")).toBe(true);
@@ -187,6 +207,8 @@ describe("resolveApiModel", () => {
     expect(resolveApiModel("opus")).toBe("claude-4.1-opus");
     expect(resolveApiModel("CLAUDE")).toBe("claude-4.6-sonnet");
     expect(resolveApiModel("Gemini")).toBe("gemini-3-pro");
+    expect(resolveApiModel("Gemini 3.5 Flash")).toBe("gemini-3.5-flash");
+    expect(resolveApiModel("Gemini 3.1 Flash-Lite")).toBe("gemini-3.1-flash-lite");
     expect(resolveApiModel("gemini-3.1-pro")).toBe("gemini-3.1-pro");
     expect(resolveApiModel("Gemini 3.1 Pro")).toBe("gemini-3.1-pro");
     expect(resolveApiModel("grok")).toBe("grok-4.1");
@@ -227,6 +249,8 @@ describe("inferModelFromLabel", () => {
     expect(inferModelFromLabel("gpt-5.1")).toBe("gpt-5.1");
     expect(inferModelFromLabel("gpt-5.1-codex")).toBe("gpt-5.1-codex");
     expect(inferModelFromLabel("gemini-3.1-pro")).toBe("gemini-3.1-pro");
+    expect(inferModelFromLabel("gemini-3.5-flash")).toBe("gemini-3.5-flash");
+    expect(inferModelFromLabel("gemini-3.1-flash-lite")).toBe("gemini-3.1-flash-lite");
   });
 
   test("preserves provider-qualified ids instead of remapping them to built-ins", () => {
@@ -237,8 +261,12 @@ describe("inferModelFromLabel", () => {
 
   test("infers 5.5 variants", () => {
     expect(inferModelFromLabel("ChatGPT 5.5")).toBe("gpt-5.5");
+    expect(inferModelFromLabel("ChatGPT 5.5 Instant")).toBe("gpt-5.5-instant");
+    expect(inferModelFromLabel("5.5 FAST")).toBe("gpt-5.5-instant");
     expect(inferModelFromLabel("GPT-5.5 Pro")).toBe("gpt-5.5-pro");
     expect(inferModelFromLabel("Pro Extended")).toBe("gpt-5.5-pro");
+    // New ChatGPT UI (2026-05): bare "Pro" label maps to default (gpt-5.5-pro)
+    expect(inferModelFromLabel("Pro")).toBe("gpt-5.5-pro");
     expect(inferModelFromLabel("Thinking Heavy")).toBe("gpt-5.5");
   });
 
@@ -262,6 +290,8 @@ describe("inferModelFromLabel", () => {
 
   test("preserves Gemini 3.1 labels", () => {
     expect(inferModelFromLabel("Gemini 3.1 Pro")).toBe("gemini-3.1-pro");
+    expect(inferModelFromLabel("Gemini 3.5 Flash")).toBe("gemini-3.5-flash");
+    expect(inferModelFromLabel("Gemini 3.1 Flash-Lite")).toBe("gemini-3.1-flash-lite");
   });
 
   test("infers Codex labels", () => {

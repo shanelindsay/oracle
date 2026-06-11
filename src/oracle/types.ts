@@ -12,7 +12,9 @@ export type KnownModelName =
   | "gpt-5.2"
   | "gpt-5.2-instant"
   | "gpt-5.2-pro"
+  | "gemini-3.1-flash-lite"
   | "gemini-3.1-pro"
+  | "gemini-3.5-flash"
   | "gemini-3-pro"
   | "claude-4.6-sonnet"
   | "claude-4.1-opus"
@@ -34,11 +36,16 @@ export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 
 export type ThinkingTimeLevel = "light" | "standard" | "extended" | "heavy";
 
+export type BrowserBundleFormat = "text" | "zip";
+
 export interface AzureOptions {
   endpoint?: string;
   apiVersion?: string;
   deployment?: string;
 }
+
+export type ApiProviderMode = "auto" | "openai" | "azure";
+export type PartialMode = "fail" | "ok";
 
 export type ClientFactory = (
   apiKey: string,
@@ -77,9 +84,14 @@ export interface FileContent {
 }
 
 export interface FileSection {
+  /** Legacy 1-based file number retained for callers that inspect createFileSections() output. */
   index: number;
   absolutePath: string;
   displayPath: string;
+  /**
+   * Legacy raw fenced section text using the historical `### File N:` heading.
+   * Generated model prompt context should render from displayPath/content instead.
+   */
   sectionText: string;
   content: string;
 }
@@ -153,6 +165,7 @@ export interface RunOracleOptions {
   preview?: boolean | string;
   previewMode?: PreviewMode;
   apiKey?: string;
+  provider?: ApiProviderMode;
   baseUrl?: string;
   azure?: AzureOptions;
   sessionId?: string;
@@ -166,6 +179,7 @@ export interface RunOracleOptions {
   browserAttachments?: "auto" | "never" | "always";
   browserInlineFiles?: boolean;
   browserBundleFiles?: boolean;
+  browserBundleFormat?: BrowserBundleFormat;
   /** Browser image generation output path. */
   generateImage?: string;
   /** Optional output path used by browser image operations. */
@@ -175,9 +189,13 @@ export interface RunOracleOptions {
    * the same ChatGPT conversation.
    */
   browserFollowUps?: string[];
+  /** Browser-only: open this existing ChatGPT conversation before submitting the prompt. */
+  browserResumeConversationUrl?: string;
   background?: boolean;
   /** Optional absolute path to save only the assistant's final text output. */
   writeOutputPath?: string;
+  /** Multi-model failure policy: fail the command or accept partial success. */
+  partialMode?: PartialMode;
   /** Number of seconds to wait before timing out, or 'auto' to use model defaults. */
   timeoutSeconds?: number | "auto";
   /** Override HTTP client timeout (milliseconds). */

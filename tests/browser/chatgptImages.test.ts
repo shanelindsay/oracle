@@ -11,6 +11,8 @@ import {
 import type { ChromeClient } from "../../src/browser/types.js";
 import { setOracleHomeDirOverrideForTest } from "../../src/oracleHome.js";
 
+const mutableGlobal = globalThis as unknown as { fetch: unknown };
+
 describe("readAssistantGeneratedImages", () => {
   class FakeElement {
     parentElement: FakeElement | null = null;
@@ -191,7 +193,7 @@ describe("saveChatGptGeneratedImages", () => {
   const originalFetch = globalThis.fetch;
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
+    mutableGlobal.fetch = originalFetch;
     vi.restoreAllMocks();
   });
 
@@ -206,7 +208,7 @@ describe("saveChatGptGeneratedImages", () => {
       }),
     } as unknown as ChromeClient["Network"];
 
-    globalThis.fetch = vi
+    mutableGlobal.fetch = vi
       .fn()
       .mockResolvedValueOnce({
         ok: true,
@@ -264,7 +266,7 @@ describe("collectGeneratedImageArtifacts", () => {
   const originalFetch = globalThis.fetch;
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
+    mutableGlobal.fetch = originalFetch;
     vi.restoreAllMocks();
     vi.useRealTimers();
     setOracleHomeDirOverrideForTest(null);
@@ -297,7 +299,7 @@ describe("collectGeneratedImageArtifacts", () => {
         cookies: [{ name: "__Secure-next-auth.session-token", value: "abc" }],
       }),
     } as unknown as ChromeClient["Network"];
-    globalThis.fetch = vi.fn().mockResolvedValue({
+    mutableGlobal.fetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       statusText: "OK",
@@ -323,5 +325,57 @@ describe("collectGeneratedImageArtifacts", () => {
     await expect(fs.readFile(result.savedImages[0]!.path)).resolves.toEqual(
       Buffer.from([4, 3, 2, 1]),
     );
+  });
+
+  test("uses unique paths for concurrent sessionless images with the same metadata", async () => {
+    const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-home-"));
+    setOracleHomeDirOverrideForTest(tmpHome);
+    const runtime = {
+      evaluate: vi.fn(async ({ expression }: { expression: string }) => {
+        if (expression.includes("/backend-api/estuary/content?id=file_")) {
+          return {
+            result: {
+              value: [
+                {
+                  url: "https://chatgpt.com/backend-api/estuary/content?id=file_same",
+                  alt: "generated image",
+                },
+              ],
+            },
+          };
+        }
+        return { result: { value: null } };
+      }),
+    } as unknown as ChromeClient["Runtime"];
+    const network = {
+      getCookies: vi.fn().mockResolvedValue({
+        cookies: [{ name: "__Secure-next-auth.session-token", value: "abc" }],
+      }),
+    } as unknown as ChromeClient["Network"];
+    mutableGlobal.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      url: "https://files.local/generated",
+      headers: { get: (name: string) => (name === "content-type" ? "image/png" : null) },
+      arrayBuffer: async () => Uint8Array.from([1, 2, 3]).buffer,
+    } as Response);
+
+    try {
+      const first = await collectGeneratedImageArtifacts({
+        Runtime: runtime,
+        Network: network,
+        answerText: "Generated image",
+      });
+      const second = await collectGeneratedImageArtifacts({
+        Runtime: runtime,
+        Network: network,
+        answerText: "Generated image",
+      });
+
+      expect(first.savedImages[0]?.path).not.toBe(second.savedImages[0]?.path);
+    } finally {
+      await fs.rm(tmpHome, { recursive: true, force: true });
+    }
   });
 });

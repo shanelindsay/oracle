@@ -7,9 +7,14 @@ import {
   navigateToChatGPT,
   navigateToPromptReadyWithFallback,
   ensurePromptReady,
+  waitForResumedConversationHydration,
   ensureNotBlocked,
   ensureLoggedIn,
 } from "../../src/browser/pageActions.js";
+import {
+  buildLoginProbeExpressionForTest,
+  buildWelcomeBackAccountPickerExpressionForTest,
+} from "../../src/browser/actions/navigation.js";
 import * as attachments from "../../src/browser/actions/attachments.js";
 import * as attachmentDataTransfer from "../../src/browser/actions/attachmentDataTransfer.js";
 import type { ChromeClient } from "../../src/browser/types.js";
@@ -21,6 +26,10 @@ beforeEach(() => {
   logger.mockClear();
 });
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe("ensureModelSelection", () => {
   test("logs when model already selected", async () => {
     const runtime = {
@@ -28,7 +37,13 @@ describe("ensureModelSelection", () => {
         result: { value: { status: "already-selected", label: "GPT-5.2 Pro" } },
       }),
     } as unknown as ChromeClient["Runtime"];
-    await expect(ensureModelSelection(runtime, "GPT-5.2 Pro", logger)).resolves.toBeUndefined();
+    await expect(ensureModelSelection(runtime, "GPT-5.2 Pro", logger)).resolves.toMatchObject({
+      requestedModel: "GPT-5.2 Pro",
+      resolvedLabel: "GPT-5.2 Pro",
+      status: "already-selected",
+      strategy: "select",
+      verified: true,
+    });
     expect(logger).toHaveBeenCalledWith("Model picker: GPT-5.2 Pro");
   });
 
@@ -41,7 +56,7 @@ describe("ensureModelSelection", () => {
     );
   });
 
-  test("includes temporary chat hint when Pro is unavailable", async () => {
+  test("includes temporary chat hint when requested Pro option is missing", async () => {
     const runtime = {
       evaluate: vi.fn().mockResolvedValue({
         result: {
@@ -53,7 +68,7 @@ describe("ensureModelSelection", () => {
       }),
     } as unknown as ChromeClient["Runtime"];
     await expect(ensureModelSelection(runtime, "GPT-5.2 Pro", logger)).rejects.toThrow(
-      /Temporary Chat/i,
+      /model labels may differ/i,
     );
   });
 
@@ -62,7 +77,7 @@ describe("ensureModelSelection", () => {
       evaluate: vi.fn().mockResolvedValue({ result: { value: { status: "button-missing" } } }),
     } as unknown as ChromeClient["Runtime"];
     await expect(ensureModelSelection(runtime, "Instant", logger)).rejects.toThrow(
-      /Unable to locate the ChatGPT model selector button/,
+      /Unable to locate the ChatGPT model selector button.*--browser-model-strategy current.*--browser-model-strategy ignore/s,
     );
   });
 });
@@ -149,6 +164,93 @@ describe("ensurePromptReady", () => {
   });
 });
 
+describe("waitForResumedConversationHydration", () => {
+  test("waits for stable prior turns and verifies the expected conversation", async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = {
+        evaluate: vi
+          .fn()
+          .mockResolvedValueOnce({ result: { value: 2 } })
+          .mockResolvedValueOnce({ result: { value: 2 } })
+          .mockResolvedValueOnce({ result: { value: 2 } })
+          .mockResolvedValueOnce({ result: { value: 2 } })
+          .mockResolvedValueOnce({
+            result: { value: "https://chatgpt.com/c/expected-thread" },
+          }),
+      } as unknown as ChromeClient["Runtime"];
+      const ensurePromptReadyMock = vi.fn().mockResolvedValue(undefined);
+
+      const promise = waitForResumedConversationHydration(runtime, 5_000, logger, {
+        ensurePromptReady: ensurePromptReadyMock,
+        requirePriorTurns: true,
+        expectedConversationUrl: "https://chatgpt.com/g/project/c/expected-thread",
+      });
+      await vi.runAllTimersAsync();
+
+      await expect(promise).resolves.toBe(2);
+      expect(ensurePromptReadyMock).toHaveBeenCalledWith(runtime, 5_000, logger);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("fails closed when no prior turns hydrate", async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = {
+        evaluate: vi.fn().mockResolvedValue({ result: { value: 0 } }),
+      } as unknown as ChromeClient["Runtime"];
+      const promise = waitForResumedConversationHydration(runtime, 1_000, logger, {
+        ensurePromptReady: vi.fn().mockResolvedValue(undefined),
+        requirePriorTurns: true,
+      });
+      const assertion = expect(promise).rejects.toMatchObject({
+        details: {
+          stage: "resume-conversation",
+          priorTurns: 0,
+          settled: false,
+        },
+      });
+      await vi.runAllTimersAsync();
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("fails closed when navigation lands on a different conversation", async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = {
+        evaluate: vi
+          .fn()
+          .mockResolvedValueOnce({ result: { value: 1 } })
+          .mockResolvedValueOnce({ result: { value: 1 } })
+          .mockResolvedValueOnce({ result: { value: 1 } })
+          .mockResolvedValueOnce({ result: { value: 1 } })
+          .mockResolvedValueOnce({ result: { value: "https://chatgpt.com/c/other-thread" } }),
+      } as unknown as ChromeClient["Runtime"];
+      const promise = waitForResumedConversationHydration(runtime, 5_000, logger, {
+        ensurePromptReady: vi.fn().mockResolvedValue(undefined),
+        requirePriorTurns: true,
+        expectedConversationUrl: "https://chatgpt.com/c/expected-thread",
+      });
+      const assertion = expect(promise).rejects.toMatchObject({
+        details: {
+          stage: "resume-conversation",
+          expectedConversationId: "expected-thread",
+          actualConversationId: "other-thread",
+        },
+      });
+      await vi.runAllTimersAsync();
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("ensureNotBlocked", () => {
   test("throws descriptive error when cloudflare detected", async () => {
     const runtime = {
@@ -183,9 +285,178 @@ describe("ensureNotBlocked", () => {
       });
     }
   });
+
+  test("throws structured browser error when ChatGPT account security block appears", async () => {
+    const runtime = {
+      evaluate: vi
+        .fn()
+        .mockResolvedValueOnce({ result: { value: "ChatGPT" } })
+        .mockResolvedValueOnce({ result: { value: false } })
+        .mockResolvedValueOnce({ result: { value: true } }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(ensureNotBlocked(runtime, false, logger)).rejects.toMatchObject({
+      details: { stage: "chatgpt-account-blocked" },
+    });
+    expect(logger).toHaveBeenCalledWith("ChatGPT account security block detected");
+  });
 });
 
 describe("ensureLoggedIn", () => {
+  function runWelcomeBackPickerForLabels(labels: string[], preferredEmail: string | null = null) {
+    const clicked: string[] = [];
+    const nodes = labels.map((label) => ({
+      textContent: label,
+      getAttribute: vi.fn((name: string) => (name === "aria-label" ? label : "")),
+      click: vi.fn(() => clicked.push(label)),
+    }));
+    const document = { querySelectorAll: vi.fn(() => nodes) };
+    const setTimeout = vi.fn((callback: () => void) => {
+      callback();
+      return 0;
+    });
+    const expression = buildWelcomeBackAccountPickerExpressionForTest(preferredEmail);
+    const evaluate = new Function("document", "setTimeout", `return ${expression};`) as (
+      document: unknown,
+      setTimeout: unknown,
+    ) => {
+      clicked?: boolean;
+      selection?: "preferred" | "only-account";
+      reason?: string;
+      accountCount?: number;
+    };
+
+    return { result: evaluate(document, setTimeout), clicked };
+  }
+
+  async function runLoginProbeForLabels(
+    labels: string[],
+    options: {
+      backendStatus?: number;
+      backendStatuses?: number[];
+      backendBody?: string;
+      backendBodies?: string[];
+      sessionStatus?: number;
+      sessionStatuses?: number[];
+      sessionBody?: unknown;
+      sessionBodies?: unknown[];
+      pathname?: string;
+      composerVisible?: boolean;
+      appSignal?: "profile" | "history" | "model" | null;
+      probeTimeoutMs?: number;
+    } = {},
+  ) {
+    const {
+      backendStatus = 200,
+      backendStatuses,
+      backendBody = "",
+      backendBodies,
+      sessionStatus = 200,
+      sessionStatuses,
+      sessionBody = { user: { id: "test-user" }, accessToken: "do-not-expose" },
+      sessionBodies,
+      pathname = "/",
+      composerVisible = false,
+      appSignal = null,
+      probeTimeoutMs = 0,
+    } = options;
+    class FakeHTMLElement {
+      constructor(
+        public textContent: string,
+        private readonly visible = true,
+      ) {}
+
+      getAttribute() {
+        return "";
+      }
+
+      getBoundingClientRect() {
+        return { width: this.visible ? 120 : 0, height: this.visible ? 32 : 0 };
+      }
+    }
+
+    const nodes = labels.map((label) => new FakeHTMLElement(label));
+    const composer = composerVisible ? new FakeHTMLElement("") : null;
+    const loggedInSignal = appSignal ? new FakeHTMLElement("") : null;
+    const document = {
+      querySelectorAll: vi.fn(() => nodes),
+      querySelector: vi.fn((selector: string) => {
+        if (
+          composer &&
+          [
+            "#prompt-textarea",
+            ".ProseMirror",
+            'textarea[data-id="prompt-textarea"]',
+            'textarea[name="prompt-textarea"]',
+            '[contenteditable="true"][role="textbox"]',
+          ].includes(selector)
+        ) {
+          return composer;
+        }
+        if (appSignal === "profile" && selector === '[data-testid="accounts-profile-button"]') {
+          return loggedInSignal;
+        }
+        if (appSignal === "history" && selector === '[data-testid^="history-item-"]') {
+          return loggedInSignal;
+        }
+        if (
+          appSignal === "model" &&
+          selector ===
+            '[data-testid="model-switcher-dropdown-button"], button.__composer-pill[aria-haspopup="menu"], button.__composer-pill'
+        ) {
+          return loggedInSignal;
+        }
+        return null;
+      }),
+    };
+    const window = {
+      getComputedStyle: vi.fn(() => ({ display: "block", visibility: "visible" })),
+    };
+    const backendStatusQueue = [...(backendStatuses ?? [backendStatus])];
+    const backendBodyQueue = [...(backendBodies ?? [backendBody])];
+    const sessionStatusQueue = [...(sessionStatuses ?? [sessionStatus])];
+    const sessionBodyQueue = [...(sessionBodies ?? [sessionBody])];
+    const next = <T>(queue: T[]): T | undefined => (queue.length > 1 ? queue.shift() : queue[0]);
+    const fetch = vi.fn().mockImplementation((url: string) => {
+      const sessionRequest = url === "/api/auth/session";
+      const status = next(sessionRequest ? sessionStatusQueue : backendStatusQueue);
+      const body = next(sessionRequest ? sessionBodyQueue : backendBodyQueue);
+      return Promise.resolve({
+        status,
+        json: vi.fn().mockImplementation(async () => {
+          if (body instanceof Error) throw body;
+          return body;
+        }),
+        clone: () => ({ text: vi.fn().mockResolvedValue(body) }),
+      });
+    });
+    const location = { href: `https://chatgpt.com${pathname}`, pathname };
+    const expression = buildLoginProbeExpressionForTest(probeTimeoutMs);
+    const evaluate = new Function(
+      "document",
+      "window",
+      "HTMLElement",
+      "fetch",
+      "location",
+      `return ${expression};`,
+    ) as (
+      document: unknown,
+      window: unknown,
+      HTMLElement: typeof FakeHTMLElement,
+      fetch: unknown,
+      location: unknown,
+    ) => Promise<{
+      ok: boolean;
+      domLoginCta: boolean;
+      status: number;
+      backendStatus: number | null;
+      sessionAuthenticated: boolean;
+      sessionResolved: boolean;
+    }>;
+
+    return evaluate(document, window, FakeHTMLElement, fetch, location);
+  }
+
   test("logs success when session is present", async () => {
     const runtime = {
       evaluate: vi.fn().mockResolvedValue({
@@ -194,6 +465,299 @@ describe("ensureLoggedIn", () => {
     } as unknown as ChromeClient["Runtime"];
     await expect(ensureLoggedIn(runtime, logger, { appliedCookies: 2 })).resolves.toBeUndefined();
     expect(logger).toHaveBeenCalledWith(expect.stringContaining("Login check passed"));
+  });
+
+  test("does not treat history items starting with login as login CTAs", async () => {
+    await expect(runLoginProbeForLabels(["Login setup instruction"])).resolves.toMatchObject({
+      ok: true,
+      domLoginCta: false,
+      status: 200,
+    });
+  });
+
+  test("still detects exact and provider login CTAs", async () => {
+    await expect(runLoginProbeForLabels(["Log in"])).resolves.toMatchObject({
+      ok: false,
+      domLoginCta: true,
+    });
+    await expect(runLoginProbeForLabels(["Continue with Google"])).resolves.toMatchObject({
+      ok: false,
+      domLoginCta: true,
+    });
+  });
+
+  test("accepts a valid cookie-authenticated session without consulting the legacy probe", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        backendStatus: 401,
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      status: 200,
+      backendStatus: null,
+      sessionAuthenticated: true,
+      sessionResolved: true,
+      domLoginCta: false,
+    });
+  });
+
+  test("falls back to authenticated app DOM when the session and legacy probes are unavailable", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionStatus: 503,
+        backendStatus: 401,
+        composerVisible: true,
+        appSignal: "profile",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      status: 503,
+      backendStatus: 401,
+      sessionAuthenticated: false,
+      sessionResolved: false,
+      appAuthenticated: true,
+    });
+  });
+
+  test("retries a transient session failure and accepts the resolved user", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionStatuses: [503, 200],
+        sessionBodies: [{}, { user: { id: "test-user" }, accessToken: "do-not-expose" }],
+        backendStatus: 401,
+        probeTimeoutMs: 500,
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      status: 200,
+      backendStatus: null,
+      sessionAuthenticated: true,
+      sessionResolved: true,
+    });
+  });
+
+  test("does not accept unavailable probes with only a model pill", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionStatus: 503,
+        backendStatus: 401,
+        composerVisible: true,
+        appSignal: "model",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 503,
+      backendStatus: 401,
+      appAuthenticated: false,
+    });
+  });
+
+  test("does not accept unavailable probes with only a composer", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionStatus: 503,
+        backendStatus: 401,
+        composerVisible: true,
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 503,
+      backendStatus: 401,
+      appAuthenticated: false,
+    });
+  });
+
+  test("treats a resolved session without a user as logged out despite stale app DOM", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionBody: {},
+        backendStatus: 200,
+        composerVisible: true,
+        appSignal: "profile",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 200,
+      backendStatus: null,
+      cfBlocked: false,
+      sessionAuthenticated: false,
+      sessionResolved: true,
+      appAuthenticated: true,
+    });
+  });
+
+  test("keeps plain session 401/403 responses authoritative", async () => {
+    for (const sessionStatus of [401, 403]) {
+      await expect(
+        runLoginProbeForLabels([], {
+          sessionStatus,
+          backendStatus: 200,
+          composerVisible: true,
+          appSignal: "profile",
+        }),
+      ).resolves.toMatchObject({
+        ok: false,
+        status: sessionStatus,
+        backendStatus: null,
+        sessionAuthenticated: false,
+        sessionResolved: false,
+        appAuthenticated: true,
+      });
+    }
+  });
+
+  test("keeps auth pages and visible login CTAs authoritative", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        pathname: "/auth/login",
+        composerVisible: true,
+        appSignal: "profile",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      onAuthPage: true,
+      appAuthenticated: true,
+    });
+
+    await expect(
+      runLoginProbeForLabels(["Log in"], {
+        composerVisible: true,
+        appSignal: "history",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      domLoginCta: true,
+      appAuthenticated: true,
+    });
+  });
+
+  test("detects Cloudflare-blocked backend probes and falls back to app DOM", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionStatus: 503,
+        backendStatus: 403,
+        backendBody: "<html><body>cf-mitigated challenge from Cloudflare</body></html>",
+        composerVisible: true,
+        appSignal: "profile",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      status: 503,
+      backendStatus: 403,
+      cfBlocked: true,
+      appAuthenticated: true,
+    });
+  });
+
+  test("does not expose session response fields in the probe result", async () => {
+    const result = await runLoginProbeForLabels([], {
+      sessionBody: {
+        user: { id: "test-user", email: "private@example.test" },
+        accessToken: "secret-access-token",
+        sessionToken: "secret-session-token",
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      sessionAuthenticated: true,
+      sessionResolved: true,
+    });
+    expect(JSON.stringify(result)).not.toContain("private@example.test");
+    expect(JSON.stringify(result)).not.toContain("secret-access-token");
+    expect(JSON.stringify(result)).not.toContain("secret-session-token");
+  });
+
+  test("does not keep stale Cloudflare state after the session resolves logged out", async () => {
+    await expect(
+      runLoginProbeForLabels([], {
+        sessionStatuses: [503, 200],
+        sessionBodies: [{}, {}],
+        backendStatus: 403,
+        backendBody: "<html><body>cf-mitigated challenge from Cloudflare</body></html>",
+        composerVisible: true,
+        probeTimeoutMs: 500,
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 200,
+      backendStatus: null,
+      cfBlocked: false,
+      sessionAuthenticated: false,
+      sessionResolved: true,
+    });
+  });
+
+  test("selects the configured welcome-back account by exact email", () => {
+    const { result, clicked } = runWelcomeBackPickerForLabels(
+      ["Continue as steipete@example.test", "Continue as pete@example.test"],
+      "pete@example.test",
+    );
+
+    expect(result).toEqual({ clicked: true, selection: "preferred", accountCount: 2 });
+    expect(clicked).toEqual(["Continue as pete@example.test"]);
+  });
+
+  test("does not click a fallback welcome-back account when configured account is missing", () => {
+    const { result, clicked } = runWelcomeBackPickerForLabels(
+      ["old@example.test"],
+      "missing@example.test",
+    );
+
+    expect(result).toMatchObject({
+      clicked: false,
+      reason: "preferred-not-found",
+      accountCount: 1,
+    });
+    expect(clicked).toEqual([]);
+  });
+
+  test("normalizes the configured account without exposing it in errors or logs", async () => {
+    vi.stubEnv("ORACLE_CHATGPT_ACCOUNT_EMAIL", " PETE@EXAMPLE.TEST ");
+    const runtime = {
+      evaluate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          result: { value: { ok: false, status: 401, url: "/backend-api/me" } },
+        })
+        .mockImplementationOnce(async ({ expression }: { expression: string }) => {
+          expect(expression).toContain('const preferredEmail = "pete@example.test"');
+          return {
+            result: {
+              value: { clicked: false, reason: "preferred-not-found", accountCount: 2 },
+            },
+          };
+        }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const error = await ensureLoggedIn(runtime, logger, { appliedCookies: 2 }).catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("ORACLE_CHATGPT_ACCOUNT_EMAIL did not match");
+    expect((error as Error).message).not.toContain("pete@example.test");
+    expect(logger.mock.calls.flat().join(" ")).not.toContain("pete@example.test");
+  });
+
+  test("does not guess when several saved accounts exist without configuration", () => {
+    const { result, clicked } = runWelcomeBackPickerForLabels([
+      "one@example.test",
+      "two@example.test",
+    ]);
+
+    expect(result).toEqual({
+      clicked: false,
+      reason: "multiple-accounts",
+      accountCount: 2,
+    });
+    expect(clicked).toEqual([]);
+  });
+
+  test("selects the only saved account without configuration", () => {
+    const { result, clicked } = runWelcomeBackPickerForLabels(["only@example.test"]);
+
+    expect(result).toEqual({ clicked: true, selection: "only-account", accountCount: 1 });
+    expect(clicked).toEqual(["only@example.test"]);
   });
 
   test("throws with cookie guidance when cookies missing", async () => {

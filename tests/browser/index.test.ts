@@ -1,4 +1,6 @@
 import path from "node:path";
+import os from "node:os";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { describe, expect, test, vi } from "vitest";
 import {
   __test__,
@@ -9,7 +11,6 @@ import {
   resolveRemoteTabLeaseProfileDirForTest,
   runBrowserMode,
   runSubmissionWithRecoveryForTest,
-  shouldSkipThinkingTimeSelectionForTest,
   shouldPreferSystemTmpDirForTest,
   shouldPreserveBrowserOnErrorForTest,
 } from "../../src/browser/index.js";
@@ -71,18 +72,99 @@ describe("shouldPreserveBrowserOnErrorForTest", () => {
   });
 });
 
-describe("shouldSkipThinkingTimeSelectionForTest", () => {
-  test("treats GPT-5.5 Pro Extended as resolved by model selection", () => {
-    expect(shouldSkipThinkingTimeSelectionForTest("GPT-5.5 Pro", "extended")).toBe(true);
-    expect(shouldSkipThinkingTimeSelectionForTest("gpt-5.5-pro", "extended")).toBe(true);
+describe("browser run target cleanup", () => {
+  test("keeps the completed conversation tab when keepBrowser is enabled", () => {
+    expect(
+      __test__.shouldCloseOwnedRunTargetAfterRun({
+        runStatus: "complete",
+        ownsTarget: true,
+        keepBrowser: true,
+      }),
+    ).toBe(false);
   });
 
-  test("keeps explicit effort selection for non-Pro or non-extended requests", () => {
-    expect(shouldSkipThinkingTimeSelectionForTest("gpt-5.5", "heavy")).toBe(false);
-    expect(shouldSkipThinkingTimeSelectionForTest("GPT-5.5 Pro", "heavy")).toBe(false);
-    expect(shouldSkipThinkingTimeSelectionForTest("GPT-5.2", "extended")).toBe(false);
+  test("closes owned completed tabs by default", () => {
+    expect(
+      __test__.shouldCloseOwnedRunTargetAfterRun({
+        runStatus: "complete",
+        ownsTarget: true,
+        keepBrowser: false,
+      }),
+    ).toBe(true);
+  });
+
+  test("does not close attached or incomplete targets", () => {
+    expect(
+      __test__.shouldCloseOwnedRunTargetAfterRun({
+        runStatus: "complete",
+        ownsTarget: false,
+        keepBrowser: false,
+      }),
+    ).toBe(false);
+    expect(
+      __test__.shouldCloseOwnedRunTargetAfterRun({
+        runStatus: "attempted",
+        ownsTarget: true,
+        keepBrowser: false,
+      }),
+    ).toBe(false);
   });
 });
+
+describe("manual-login profile setup gate", () => {
+  test("fails fast for an uninitialized manual-login profile unless setup keeps Chrome open", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "oracle-empty-profile-"));
+    try {
+      await expect(
+        __test__.assertManualLoginProfileReadyForRun({
+          userDataDir: dir,
+          keepBrowser: false,
+        }),
+      ).rejects.toThrow(/private Chrome profile/i);
+
+      await expect(
+        __test__.assertManualLoginProfileReadyForRun({
+          userDataDir: dir,
+          keepBrowser: true,
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("accepts an initialized manual-login Chrome profile", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "oracle-initialized-profile-"));
+    try {
+      await mkdir(path.join(dir, "Default"));
+      await expect(
+        __test__.assertManualLoginProfileReadyForRun({
+          userDataDir: dir,
+          keepBrowser: false,
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("formats the first-time setup command with the selected profile", () => {
+    expect(__test__.formatManualLoginSetupCommand("/tmp/oracle profile")).toContain(
+      '--browser-manual-login-profile-dir "/tmp/oracle profile"',
+    );
+  });
+
+  test("caps non-setup manual-login waits so MCP callers fail fast", () => {
+    expect(__test__.resolveManualLoginWaitMs(20 * 60_000, false)).toBe(30_000);
+    expect(__test__.resolveManualLoginWaitMs(5_000, false)).toBe(5_000);
+    expect(__test__.resolveManualLoginWaitMs(20 * 60_000, true)).toBe(20 * 60_000);
+  });
+});
+
+// NOTE: shouldSkipThinkingTimeSelection was removed — it incorrectly assumed
+// that selecting "Pro" in the picker always implied Extended effort, which is
+// wrong for lower-tier plans where Pro defaults to Standard. The thinking time
+// step now always runs; ensureThinkingTime handles the already-selected case.
 
 describe("formatBrowserTurnTranscript", () => {
   test("keeps single-turn browser output unchanged", () => {
@@ -122,6 +204,167 @@ describe("formatBrowserTurnTranscript", () => {
     );
     expect(result.answerMarkdown).toContain("### Answer\n\nrevised answer");
     expect(result.answerText).toBe(result.answerMarkdown);
+  });
+});
+
+describe("ChatGPT UI warning detection", () => {
+  test("classifies request-speed warnings as rate limits", () => {
+    expect(
+      __test__.classifyChatGptUiWarningText(
+        "You are sending too many requests too quickly. Please try again later.",
+      ),
+    ).toBe("rate_limit");
+  });
+
+  test("classifies visually mangled request-speed modal text as rate limits", () => {
+    expect(
+      __test__.classifyChatGptUiWarningText(
+        "Too many reque t. You’re making reque t too quickly. We’ve temporarily limited access to your conversations. Please wait a few minutes before trying again.",
+      ),
+    ).toBe("rate_limit");
+  });
+
+  test("classifies bare retry-later warnings as temporary unavailability", () => {
+    expect(__test__.classifyChatGptUiWarningText("Try again later.")).toBe("temporary_unavailable");
+  });
+
+  test("collects visible warning candidates from the browser DOM", async () => {
+    const Runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: [
+            {
+              text: "You are sending too many requests too quickly. Please try again later.",
+              source: "selector",
+              role: "alert",
+              ariaLive: "assertive",
+              selector: '[role="alert"]',
+            },
+            {
+              text: "ordinary page text",
+              source: "visible-warning-text",
+            },
+          ],
+        },
+      }),
+    };
+
+    await expect(__test__.collectChatGptUiWarnings(Runtime as never)).resolves.toEqual([
+      {
+        type: "rate_limit",
+        message: "You are sending too many requests too quickly. Please try again later.",
+        source: "selector",
+        role: "alert",
+        ariaLive: "assertive",
+        selector: '[role="alert"]',
+      },
+    ]);
+    const expression = Runtime.evaluate.mock.calls[0]?.[0]?.expression;
+    expect(expression).not.toContain("createTreeWalker");
+    expect(expression).not.toContain('[class*="error" i]');
+    expect(expression).not.toContain('[class*="warning" i]');
+    expect(expression).toContain("current = current.parentElement");
+    expect(expression).toContain("Number.parseFloat(currentStyle.opacity || '1') === 0");
+  });
+
+  test("redacts account and token-like values from warning details", async () => {
+    const Runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: [
+            {
+              text: "Sign in as private@example.test with session_token=secret-session-value",
+              source: "selector",
+              role: "dialog",
+              selector: '[role="dialog"]',
+            },
+          ],
+        },
+      }),
+    };
+
+    const warnings = await __test__.collectChatGptUiWarnings(Runtime as never);
+    expect(warnings).toEqual([
+      {
+        type: "auth_or_challenge",
+        message: "Sign in as [redacted-email] with session_token=[redacted]",
+        source: "selector",
+        role: "dialog",
+        ariaLive: null,
+        selector: '[role="dialog"]',
+      },
+    ]);
+    expect(JSON.stringify(warnings)).not.toContain("private@example.test");
+    expect(JSON.stringify(warnings)).not.toContain("secret-session-value");
+  });
+
+  test("builds a structured timeout error when ChatGPT shows a blocking warning", async () => {
+    const Runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: [
+            {
+              text: "You are sending too many requests too quickly. Please try again later.",
+              source: "selector",
+              role: "alert",
+              ariaLive: "assertive",
+              selector: '[role="alert"]',
+            },
+          ],
+        },
+      }),
+    };
+    const logger = vi.fn<(message: string) => void>();
+
+    const error = await __test__.createAssistantTimeoutError({
+      Runtime: Runtime as never,
+      logger: logger as never,
+      runtime: { chromePort: 9222 },
+      diagnostics: { domPath: "/tmp/assistant-timeout.dom.json" },
+      cause: new Error("timeout"),
+    });
+
+    expect(error.message).toContain("rate-limit warning");
+    expect(error.details).toMatchObject({
+      stage: "assistant-timeout",
+      code: "chatgpt-ui-warning",
+      runtime: { chromePort: 9222 },
+      diagnostics: { domPath: "/tmp/assistant-timeout.dom.json" },
+      uiWarning: {
+        type: "rate_limit",
+        message: "You are sending too many requests too quickly. Please try again later.",
+      },
+    });
+    expect(logger).toHaveBeenCalledWith(
+      "[browser] ChatGPT UI warning detected (rate_limit): You are sending too many requests too quickly. Please try again later.",
+    );
+  });
+
+  test("keeps the generic timeout error when no blocking warning is visible", async () => {
+    const Runtime = {
+      evaluate: vi.fn().mockResolvedValue({ result: { value: [] } }),
+    };
+
+    const error = await __test__.createAssistantTimeoutError({
+      Runtime: Runtime as never,
+      logger: vi.fn() as never,
+      runtime: { chromePort: 9222 },
+      cause: new Error("timeout"),
+    });
+
+    expect(error.message).toBe(
+      "Assistant response timed out before completion; reattach later to capture the answer.",
+    );
+    expect(error.details).toMatchObject({
+      stage: "assistant-timeout",
+      runtime: { chromePort: 9222 },
+    });
+    expect(error.details).not.toHaveProperty("uiWarning");
+  });
+
+  test("routes plain response observer timeouts through assistant timeout handling", () => {
+    expect(__test__.isAssistantResponseTimeoutError(new Error("Response timeout"))).toBe(true);
+    expect(__test__.isAssistantResponseTimeoutError(new Error("Navigation timeout"))).toBe(false);
   });
 });
 
