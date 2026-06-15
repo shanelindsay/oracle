@@ -890,7 +890,16 @@ function buildResponseObserverExpression(
       const shortAnswer = initialLength > 0 && initialLength < 16;
       const mediumAnswer = initialLength >= 16 && initialLength < 40;
       const longAnswer = initialLength >= 40 && initialLength < 500;
-      const settleWindowMs = shortAnswer ? 12_000 : mediumAnswer ? 5_000 : longAnswer ? 8_000 : 10_000;
+      const likelyStreamingPrefix = initialLength > 0 && initialLength <= 3;
+      const settleWindowMs = likelyStreamingPrefix
+        ? 45_000
+        : shortAnswer
+          ? 12_000
+          : mediumAnswer
+            ? 5_000
+            : longAnswer
+              ? 8_000
+              : 10_000;
       const settleIntervalMs = 400;
       const deadline = Date.now() + settleWindowMs;
       let latest = snapshot;
@@ -930,7 +939,9 @@ function buildResponseObserverExpression(
         const stopVisible = Boolean(document.querySelector(STOP_SELECTOR));
         const finishedVisible = isLastAssistantTurnFinished();
 
-        if (finishedVisible || (!stopVisible && stableCycles >= stableTarget)) {
+        const finishedStableEnough =
+          !shortAnswer || (stableCycles >= stableTarget && nextLength >= lastLength);
+        if ((finishedVisible && finishedStableEnough) || (!stopVisible && stableCycles >= stableTarget)) {
           break;
         }
       }

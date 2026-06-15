@@ -1923,8 +1923,10 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         }
       }
       const minAnswerChars = 16;
-      if (turnAnswerText.trim().length > 0 && turnAnswerText.trim().length < minAnswerChars) {
-        const deadline = Date.now() + 12_000;
+      const initialShortAnswerLength = turnAnswerText.trim().length;
+      if (initialShortAnswerLength > 0 && initialShortAnswerLength < minAnswerChars) {
+        const likelyStreamingPrefix = initialShortAnswerLength <= 3;
+        const deadline = Date.now() + (likelyStreamingPrefix ? 45_000 : 12_000);
         let bestText = turnAnswerText.trim();
         let stableCycles = 0;
         while (Date.now() < deadline) {
@@ -1941,6 +1943,9 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
             stableCycles += 1;
           }
           if (stableCycles >= 3 && bestText.length >= minAnswerChars) {
+            break;
+          }
+          if (!likelyStreamingPrefix && stableCycles >= 3) {
             break;
           }
           await delay(400);

@@ -901,6 +901,12 @@ describe("waitForAssistantResponse", () => {
     expect(capturedExpression).not.toContain("document.querySelectorAll('.markdown')");
     expect(capturedExpression).toContain("data-message-author-role");
     expect(capturedExpression).toContain("role === 'assistant'");
+    expect(capturedExpression).toContain(
+      "const likelyStreamingPrefix = initialLength > 0 && initialLength <= 3",
+    );
+    expect(capturedExpression).toContain("? 45_000");
+    expect(capturedExpression).toContain("const finishedStableEnough");
+    expect(capturedExpression).toContain("finishedVisible && finishedStableEnough");
   });
 
   test("falls back to snapshot when observer fails", async () => {
