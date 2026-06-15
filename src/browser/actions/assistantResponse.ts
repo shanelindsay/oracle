@@ -59,16 +59,15 @@ function isAnswerNowPlaceholderText(normalized: string): boolean {
 
 function buildActiveThinkingStatusPredicateJs(fnName: string): string {
   const labelsLiteral = JSON.stringify(THINKING_STATUS_LABELS);
-  const stopSelectorLiteral = JSON.stringify(STOP_BUTTON_SELECTOR);
   return `const ${fnName} = (snapshot) => {
     const normalized = String(snapshot?.text ?? '').toLowerCase().replace(/\\s+/g, ' ').trim();
     if (!normalized) return false;
     const labels = ${labelsLiteral};
-    const matches =
+    return (
       labels.includes(normalized) ||
-      (normalized.startsWith('thought for ') && normalized.length <= 40) ||
-      (normalized.startsWith('pro thinking') && normalized.length <= 40);
-    return matches && Boolean(document.querySelector(${stopSelectorLiteral}));
+      /^thought for \\d+(?:\\.\\d+)?\\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/.test(normalized) ||
+      (normalized.startsWith('pro thinking') && normalized.length <= 40)
+    );
   };`;
 }
 
