@@ -309,7 +309,7 @@ describe("saveChatGptGeneratedImages", () => {
       }),
     } as unknown as ChromeClient["Runtime"];
 
-    globalThis.fetch = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
+    mutableGlobal.fetch = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
 
     const result = await saveChatGptGeneratedImages({
       Network: network,
@@ -342,7 +342,7 @@ describe("saveChatGptGeneratedImages", () => {
         cookies: [{ name: "__Secure-next-auth.session-token", value: "abc" }],
       }),
     } as unknown as ChromeClient["Network"];
-    globalThis.fetch = vi.fn();
+    mutableGlobal.fetch = vi.fn();
 
     const result = await saveChatGptGeneratedImages({
       Network: network,
@@ -577,7 +577,7 @@ describe("collectGeneratedImageArtifacts", () => {
     const client = {
       send: vi.fn().mockResolvedValue({}),
     } as unknown as ChromeClient;
-    globalThis.fetch = vi.fn().mockResolvedValue({
+    mutableGlobal.fetch = vi.fn().mockResolvedValue({
       ok: false,
       status: 404,
       statusText: "Not Found",
