@@ -137,7 +137,7 @@ export async function waitForAssistantResponse(
       logger("Captured assistant response via snapshot watchdog");
       evaluationPromise.catch(() => undefined);
       await terminateRuntimeExecution(Runtime);
-      return winner.value;
+      return assertNotSingleCharacterAssistantCapture(winner.value);
     }
     // Evaluation won - abort the poller to prevent it from running until timeout
     pollerAbort.abort();
@@ -167,7 +167,7 @@ export async function waitForAssistantResponse(
           expectedConversationId,
         );
         if (recovered) {
-          return recovered;
+          return assertNotSingleCharacterAssistantCapture(recovered);
         }
         await logDomFailure(Runtime, logger, "assistant-response");
         throw error ?? new Error("Failed to capture assistant response");
@@ -194,7 +194,7 @@ export async function waitForAssistantResponse(
         expectedConversationId,
       );
       if (recovered) {
-        return recovered;
+        return assertNotSingleCharacterAssistantCapture(recovered);
       }
       remainingMs = Math.max(0, timeoutMs - (Date.now() - start));
       if (remainingMs > 0) {
@@ -203,7 +203,7 @@ export async function waitForAssistantResponse(
           delay(remainingMs).then(() => null),
         ]);
         if (polled && polled.kind === "poll" && polled.value) {
-          return polled.value;
+          return assertNotSingleCharacterAssistantCapture(polled.value);
         }
       }
     }
@@ -240,14 +240,14 @@ export async function waitForAssistantResponse(
         expectedConversationId,
       );
       if (completed) {
-        return completed;
+        return assertNotSingleCharacterAssistantCapture(completed);
       }
     } else if (completionVisible) {
       // No-op: completion UI surfaced and stop button is gone.
     }
   }
 
-  return candidate;
+  return assertNotSingleCharacterAssistantCapture(candidate);
 }
 
 export async function readAssistantSnapshot(
@@ -323,6 +323,33 @@ export function buildCopyExpressionForTest(
   meta: { messageId?: string | null; turnId?: string | null } = {},
 ): string {
   return buildCopyExpression(meta);
+}
+
+export function isSingleCharacterAssistantCaptureForTest(
+  answer: { text?: string; html?: string } | null,
+): boolean {
+  return isSingleCharacterAssistantCapture(answer);
+}
+
+function assertNotSingleCharacterAssistantCapture<T extends { text?: string; html?: string }>(
+  answer: T,
+): T {
+  if (isSingleCharacterAssistantCapture(answer)) {
+    throw new Error(
+      "Assistant response capture returned a single character; treating it as incomplete so the browser tab can be reattached.",
+    );
+  }
+  return answer;
+}
+
+function isSingleCharacterAssistantCapture(
+  answer: { text?: string; html?: string } | null,
+): boolean {
+  if (!answer || isGeneratedImageAssistantAnswer(answer)) {
+    return false;
+  }
+  const text = cleanAssistantText(String(answer.text ?? "")).trim();
+  return /^[A-Za-z0-9]$/.test(text);
 }
 
 async function recoverAssistantResponse(

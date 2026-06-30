@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import {
   buildActiveThinkingStatusPredicateJsForTest,
   buildAssistantSnapshotExpressionForTest,
+  isSingleCharacterAssistantCaptureForTest,
   matchesThinkingStatusLabelForTest,
 } from "../../src/browser/actions/assistantResponse.js";
 
@@ -53,5 +54,16 @@ describe("assistant thinking-status capture", () => {
     expect(expression).toContain("isActiveThinkingStatus");
     expect(expression).toContain("thought for");
     expect(expression).toContain("const fallback = extractFallback();");
+  });
+
+  test("classifies one-character text as incomplete capture", () => {
+    expect(isSingleCharacterAssistantCaptureForTest({ text: "I" })).toBe(true);
+    expect(isSingleCharacterAssistantCaptureForTest({ text: "OK" })).toBe(false);
+    expect(
+      isSingleCharacterAssistantCaptureForTest({
+        text: "Generated image.",
+        html: "/backend-api/estuary/content?id=file_123",
+      }),
+    ).toBe(false);
   });
 });
