@@ -144,6 +144,7 @@ interface CliOptions extends OptionValues {
   browserModelStrategy?: "select" | "current" | "ignore";
   browserManualLogin?: boolean;
   browserManualLoginProfileDir?: string;
+  copyProfile?: string;
   browserThinkingTime?: "light" | "standard" | "extended" | "heavy";
   browserResearch?: "off" | "deep";
   browserFollowUp?: string[];
@@ -151,7 +152,7 @@ interface CliOptions extends OptionValues {
   browserAttachments?: string;
   browserInlineFiles?: boolean;
   browserBundleFiles?: boolean;
-  browserBundleFormat?: "text" | "zip";
+  browserBundleFormat?: "auto" | "text" | "zip";
   remoteChrome?: string;
   browserPort?: number;
   browserDebugPort?: number;
@@ -753,6 +754,12 @@ program
       "Persistent Chrome profile directory for manual-login browser runs.",
     ).hideHelp(),
   )
+  .addOption(
+    new Option(
+      "--copy-profile <dir>",
+      'Copy a signed-in Chrome user-data dir to a throwaway profile and run browser mode against it (login-free; auto-cleanup). e.g. "$HOME/Library/Application Support/Google/Chrome".',
+    ),
+  )
   .addOption(new Option("--browser-headless", "Launch Chrome in headless mode.").hideHelp())
   .addOption(
     new Option(
@@ -806,7 +813,7 @@ program
   .addOption(
     new Option(
       "--browser-attachments <mode>",
-      "How to deliver --file inputs in browser mode: auto (default) pastes inline up to ~60k chars then uploads; never always paste inline; always always upload.",
+      "How to deliver --file inputs in browser mode: auto (default) pastes text inline up to ~60k chars then uploads; never requires inline-compatible text files; always uploads.",
     )
       .choices(["auto", "never", "always"])
       .default("auto"),
@@ -845,10 +852,10 @@ program
   .addOption(
     new Option(
       "--browser-bundle-format <format>",
-      "Bundle format for browser uploads when files are bundled: text (default) or zip.",
+      "Bundle format for browser uploads when files are bundled: auto (default), text, or zip.",
     )
-      .choices(["text", "zip"])
-      .default("text"),
+      .choices(["auto", "text", "zip"])
+      .default("auto"),
   )
   .addOption(
     new Option(
@@ -1351,7 +1358,7 @@ function buildRunOptions(
       "auto",
     browserInlineFiles: overrides.browserInlineFiles ?? options.browserInlineFiles ?? false,
     browserBundleFiles: overrides.browserBundleFiles ?? options.browserBundleFiles ?? false,
-    browserBundleFormat: overrides.browserBundleFormat ?? options.browserBundleFormat ?? "text",
+    browserBundleFormat: overrides.browserBundleFormat ?? options.browserBundleFormat ?? "auto",
     generateImage: overrides.generateImage ?? options.generateImage,
     outputPath: overrides.outputPath ?? options.output,
     browserFollowUps: overrides.browserFollowUps ?? options.browserFollowUp ?? [],
@@ -2116,6 +2123,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
       await import("../src/cli/browserConfig.js");
     const config = await buildBrowserConfig({
       ...options,
+      remoteHost: remoteHost ?? undefined,
       model: activeModel,
       browserModelLabel: resolveBrowserModelLabel(cliModelArg, activeModel),
     });
