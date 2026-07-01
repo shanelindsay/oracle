@@ -54,6 +54,7 @@ describe("assistant thinking-status capture", () => {
     expect(expression).toContain("isActiveThinkingStatus");
     expect(expression).toContain("thought for");
     expect(expression).toContain("const fallback = extractFallback();");
+    expect(expression).toContain("isSingleCharacterCapture");
   });
 
   test("classifies one-character text as incomplete capture", () => {

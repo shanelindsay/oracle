@@ -708,18 +708,26 @@ function buildAssistantSnapshotExpression(
       return normalized.includes('answer now') && (normalized.includes('pro thinking') || normalized.includes('chatgpt said'));
     };
     ${buildActiveThinkingStatusPredicateJs("isActiveThinkingStatus")}
+    const isSingleCharacterCapture = (snapshot) =>
+      /^[A-Za-z0-9]$/.test(String(snapshot?.text ?? '').replace(/\\s+/g, ' ').trim());
     if (
       extracted &&
       extracted.text &&
       !isPlaceholder(extracted) &&
-      !isActiveThinkingStatus(extracted)
+      !isActiveThinkingStatus(extracted) &&
+      !isSingleCharacterCapture(extracted)
     ) {
       return extracted;
     }
     // Fallback for ChatGPT project view: answers can live outside conversation turns.
     const extractFallback = ${buildMarkdownFallbackExtractor("MIN_TURN_INDEX")};
     const fallback = extractFallback();
-    if (fallback && !isPlaceholder(fallback) && !isActiveThinkingStatus(fallback)) {
+    if (
+      fallback &&
+      !isPlaceholder(fallback) &&
+      !isActiveThinkingStatus(fallback) &&
+      !isSingleCharacterCapture(fallback)
+    ) {
       return fallback;
     }
     return null;
@@ -770,6 +778,8 @@ function buildResponseObserverExpression(
       return normalized.includes('answer now') && (normalized.includes('pro thinking') || normalized.includes('chatgpt said'));
     };
     ${buildActiveThinkingStatusPredicateJs("isActiveThinkingStatus")}
+    const isSingleCharacterCapture = (snapshot) =>
+      /^[A-Za-z0-9]$/.test(String(snapshot?.text ?? '').replace(/\\s+/g, ' ').trim());
 
     // Helper to detect assistant turns - must match buildAssistantExtractor logic for consistency.
     const isAssistantTurn = (node) => {
@@ -837,7 +847,8 @@ function buildResponseObserverExpression(
             const extractedCandidate =
               extractedRaw &&
               !isAnswerNowPlaceholder(extractedRaw) &&
-              !isActiveThinkingStatus(extractedRaw)
+              !isActiveThinkingStatus(extractedRaw) &&
+              !isSingleCharacterCapture(extractedRaw)
                 ? extractedRaw
                 : null;
             let extracted = acceptSnapshot(extractedCandidate);
@@ -846,7 +857,8 @@ function buildResponseObserverExpression(
               const fallbackCandidate =
                 fallbackRaw &&
                 !isAnswerNowPlaceholder(fallbackRaw) &&
-                !isActiveThinkingStatus(fallbackRaw)
+                !isActiveThinkingStatus(fallbackRaw) &&
+                !isSingleCharacterCapture(fallbackRaw)
                   ? fallbackRaw
                   : null;
               extracted = acceptSnapshot(fallbackCandidate);
@@ -938,7 +950,8 @@ function buildResponseObserverExpression(
         const refreshedCandidate =
           refreshedRaw &&
           !isAnswerNowPlaceholder(refreshedRaw) &&
-          !isActiveThinkingStatus(refreshedRaw)
+          !isActiveThinkingStatus(refreshedRaw) &&
+          !isSingleCharacterCapture(refreshedRaw)
             ? refreshedRaw
             : null;
         let refreshed = acceptSnapshot(refreshedCandidate);
@@ -947,7 +960,8 @@ function buildResponseObserverExpression(
           const fallbackCandidate =
             fallbackRaw &&
             !isAnswerNowPlaceholder(fallbackRaw) &&
-            !isActiveThinkingStatus(fallbackRaw)
+            !isActiveThinkingStatus(fallbackRaw) &&
+            !isSingleCharacterCapture(fallbackRaw)
               ? fallbackRaw
               : null;
           refreshed = acceptSnapshot(fallbackCandidate);
@@ -978,7 +992,8 @@ function buildResponseObserverExpression(
     const extractedCandidate =
       extractedRaw &&
       !isAnswerNowPlaceholder(extractedRaw) &&
-      !isActiveThinkingStatus(extractedRaw)
+      !isActiveThinkingStatus(extractedRaw) &&
+      !isSingleCharacterCapture(extractedRaw)
         ? extractedRaw
         : null;
     let extracted = acceptSnapshot(extractedCandidate);
@@ -987,7 +1002,8 @@ function buildResponseObserverExpression(
       const fallbackCandidate =
         fallbackRaw &&
         !isAnswerNowPlaceholder(fallbackRaw) &&
-        !isActiveThinkingStatus(fallbackRaw)
+        !isActiveThinkingStatus(fallbackRaw) &&
+        !isSingleCharacterCapture(fallbackRaw)
           ? fallbackRaw
           : null;
       extracted = acceptSnapshot(fallbackCandidate);
