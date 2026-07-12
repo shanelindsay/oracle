@@ -4,10 +4,13 @@ import {
   PROMPT_PRIMARY_SELECTOR,
   PROMPT_FALLBACK_SELECTOR,
   SEND_BUTTON_SELECTORS,
-  CONVERSATION_TURN_SELECTOR,
   STOP_BUTTON_SELECTOR,
   ASSISTANT_ROLE_SELECTOR,
 } from "../constants.js";
+import {
+  buildConversationTurnCountExpression,
+  buildConversationTurnListExpression,
+} from "../conversationTurns.js";
 import { delay } from "../utils.js";
 import { logDomFailure } from "../domDebug.js";
 import { buildClickDispatcher } from "./domEvents.js";
@@ -212,6 +215,7 @@ export async function submitPrompt(
 
   const clicked = await attemptSendButton(
     runtime,
+    input,
     logger,
     deps?.attachmentNames,
     deps?.attachmentTimeoutMs,
@@ -643,6 +647,7 @@ export function buildAttachmentReadyExpressionForTest(attachmentNames: Attachmen
 
 async function attemptSendButton(
   Runtime: ChromeClient["Runtime"],
+  Input: ChromeClient["Input"],
   _logger?: BrowserLogger,
   attachmentNames?: AttachmentReadyInput[],
   attachmentTimeoutMs?: number | null,
@@ -675,10 +680,15 @@ async function attemptSendButton(
       candidates.push(...Array.from(document.querySelectorAll(selector)));
     }
     const button = candidates.find((node) => isVisible(node) && isEnabled(node)) || null;
-    if (!button) return 'missing';
-    // Use unified pointer/mouse sequence to satisfy React handlers.
+    if (!button) return { status: 'missing' };
+    button.scrollIntoView({ block: 'center', inline: 'center' });
+    const rect = button.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      return { status: 'point', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    }
+    // Last-resort fallback for unusual DOMs where the button is visible but has no useful rect.
     dispatchClickSequence(button);
-    return 'clicked';
+    return { status: 'clicked' };
   })()`;
 
   // Give attachment-bearing submissions more headroom. ChatGPT's chip render can
@@ -698,10 +708,24 @@ async function attemptSendButton(
       }
     }
     const { result } = await Runtime.evaluate({ expression: script, returnByValue: true });
-    if (result.value === "clicked") {
+    const value = result.value as
+      | { status?: "clicked" | "missing" | "point"; x?: number; y?: number }
+      | string
+      | undefined;
+    const status = typeof value === "string" ? value : value?.status;
+    if (
+      status === "point" &&
+      typeof value === "object" &&
+      typeof value.x === "number" &&
+      typeof value.y === "number"
+    ) {
+      await clickTrustedPoint(Runtime, Input, value.x, value.y);
       return true;
     }
-    if (result.value === "missing") {
+    if (status === "clicked") {
+      return true;
+    }
+    if (status === "missing") {
       break;
     }
     await delay(100);
@@ -720,6 +744,29 @@ async function attemptSendButton(
     );
   }
   return false;
+}
+
+async function clickTrustedPoint(
+  Runtime: ChromeClient["Runtime"],
+  Input: ChromeClient["Input"],
+  x: number,
+  y: number,
+): Promise<void> {
+  if (Input && typeof Input.dispatchMouseEvent === "function") {
+    await Input.dispatchMouseEvent({ type: "mouseMoved", x, y });
+    await Input.dispatchMouseEvent({ type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await Input.dispatchMouseEvent({ type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    return;
+  }
+  await Runtime.evaluate({
+    expression: `(() => {
+      const el = document.elementFromPoint(${JSON.stringify(x)}, ${JSON.stringify(y)});
+      if (!(el instanceof HTMLElement)) return false;
+      el.click();
+      return true;
+    })()`,
+    returnByValue: true,
+  });
 }
 
 function sendButtonTimeoutMs(
@@ -748,7 +795,6 @@ async function verifyPromptCommitted(
   const inputSelectorsLiteral = JSON.stringify(INPUT_SELECTORS);
   const stopSelectorLiteral = JSON.stringify(STOP_BUTTON_SELECTOR);
   const assistantSelectorLiteral = JSON.stringify(ASSISTANT_ROLE_SELECTOR);
-  const turnSelectorLiteral = JSON.stringify(CONVERSATION_TURN_SELECTOR);
   let baseline: number | null =
     typeof baselineTurns === "number" && Number.isFinite(baselineTurns) && baselineTurns >= 0
       ? Math.floor(baselineTurns)
@@ -756,7 +802,7 @@ async function verifyPromptCommitted(
   if (baseline === null) {
     try {
       const { result } = await Runtime.evaluate({
-        expression: `document.querySelectorAll(${turnSelectorLiteral}).length`,
+        expression: buildConversationTurnCountExpression(),
         returnByValue: true,
       });
       const raw = typeof result?.value === "number" ? result.value : Number(result?.value);
@@ -783,8 +829,7 @@ async function verifyPromptCommitted(
 	    };
 	    const normalizedPrompt = normalize(${encodedPrompt});
 	    const normalizedPromptPrefix = normalizedPrompt.slice(0, 120);
-	    const CONVERSATION_SELECTOR = ${JSON.stringify(CONVERSATION_TURN_SELECTOR)};
-	    const articles = Array.from(document.querySelectorAll(CONVERSATION_SELECTOR));
+	    const articles = ${buildConversationTurnListExpression()};
 	    const normalizedTurns = articles.map((node) => normalize(node?.innerText));
 	    const readValue = (node) => {
 	      if (!node) return '';
@@ -844,20 +889,13 @@ async function verifyPromptCommitted(
     };
   })()`;
 
+  let lastProbe: CommitProbeState | undefined;
   while (Date.now() < deadline) {
     const { result } = await Runtime.evaluate({ expression: script, returnByValue: true });
-    const info = result.value as {
-      baseline?: number;
-      userMatched?: boolean;
-      prefixMatched?: boolean;
-      lastMatched?: boolean;
-      hasNewTurn?: boolean;
-      stopVisible?: boolean;
-      assistantVisible?: boolean;
-      composerCleared?: boolean;
-      inConversation?: boolean;
-      turnsCount?: number;
-    };
+    const info = result.value as CommitProbeState | undefined;
+    if (info && typeof info === "object") {
+      lastProbe = info;
+    }
     const turnsCount = (result.value as { turnsCount?: number } | undefined)?.turnsCount;
     const matchesPrompt = Boolean(info?.lastMatched || info?.userMatched || info?.prefixMatched);
     const baselineUnknown =
@@ -874,14 +912,13 @@ async function verifyPromptCommitted(
     }
     await delay(100);
   }
+  const finalProbe = await Runtime.evaluate({ expression: script, returnByValue: true })
+    .then((res) => res?.result?.value as CommitProbeState | undefined)
+    .catch(() => undefined);
+  const probe = finalProbe && typeof finalProbe === "object" ? finalProbe : lastProbe;
   if (logger) {
     logger(
-      `Prompt commit check failed; latest state: ${await Runtime.evaluate({
-        expression: script,
-        returnByValue: true,
-      })
-        .then((res) => JSON.stringify(res?.result?.value))
-        .catch(() => "unavailable")}`,
+      `Prompt commit check failed; latest state: ${probe ? JSON.stringify(probe) : "unavailable"}`,
     );
     await logDomFailure(Runtime, logger, "prompt-commit");
   }
@@ -896,7 +933,51 @@ async function verifyPromptCommitted(
       },
     );
   }
-  throw new Error("Prompt did not appear in conversation before timeout (send may have failed)");
+  throw new BrowserAutomationError(
+    "Prompt did not appear in conversation before timeout (send may have failed)",
+    {
+      stage: "submit-prompt",
+      code: "prompt-commit-timeout",
+      promptLength: prompt.trim().length,
+      timeoutMs,
+      commitProbe: probe ? summarizeCommitProbe(probe) : undefined,
+    },
+  );
+}
+
+interface CommitProbeState {
+  baseline?: number;
+  userMatched?: boolean;
+  prefixMatched?: boolean;
+  lastMatched?: boolean;
+  hasNewTurn?: boolean;
+  stopVisible?: boolean;
+  assistantVisible?: boolean;
+  composerCleared?: boolean;
+  inConversation?: boolean;
+  turnsCount?: number;
+  href?: string;
+  editorValue?: string;
+  fallbackValue?: string;
+  lastTurn?: string;
+}
+
+// Keep booleans/counts but replace free text with lengths so session metadata stays lean.
+function summarizeCommitProbe(probe: CommitProbeState): Record<string, unknown> {
+  return {
+    baseline: probe.baseline,
+    turnsCount: probe.turnsCount,
+    userMatched: probe.userMatched,
+    prefixMatched: probe.prefixMatched,
+    lastMatched: probe.lastMatched,
+    hasNewTurn: probe.hasNewTurn,
+    stopVisible: probe.stopVisible,
+    assistantVisible: probe.assistantVisible,
+    composerCleared: probe.composerCleared,
+    inConversation: probe.inConversation,
+    editorLength: typeof probe.editorValue === "string" ? probe.editorValue.length : undefined,
+    lastTurnLength: typeof probe.lastTurn === "string" ? probe.lastTurn.length : undefined,
+  };
 }
 
 // biome-ignore lint/style/useNamingConvention: test-only export used in vitest suite

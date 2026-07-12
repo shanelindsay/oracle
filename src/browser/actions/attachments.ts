@@ -1,11 +1,7 @@
 import path from "node:path";
 import type { ChromeClient, BrowserAttachment, BrowserLogger } from "../types.js";
-import {
-  CONVERSATION_TURN_SELECTOR,
-  INPUT_SELECTORS,
-  SEND_BUTTON_SELECTORS,
-  UPLOAD_STATUS_SELECTORS,
-} from "../constants.js";
+import { INPUT_SELECTORS, SEND_BUTTON_SELECTORS, UPLOAD_STATUS_SELECTORS } from "../constants.js";
+import { buildConversationTurnListExpression } from "../conversationTurns.js";
 import { delay } from "../utils.js";
 import { logDomFailure } from "../domDebug.js";
 import { transferAttachmentViaDataTransfer } from "./attachmentDataTransfer.js";
@@ -1335,7 +1331,14 @@ export async function waitForAttachmentCompletion(
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const expectedNormalized = expectedNames.map((name) => name.toLowerCase());
+  const expectedInputBasenames = expectedNormalized
+    .map((name) => name.split("/").pop()?.split("\\").pop() ?? name)
+    .map((name) => name.toLowerCase().replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const expectedInputSignature = expectedInputBasenames.slice().sort().join("\0");
   let inputMatchSince: number | null = null;
+  let inputOnlyReadySince: number | null = null;
+  let inputOnlySignature = "";
   let sawInputMatch = false;
   let attachmentMatchSince: number | null = null;
   let lastVerboseLog = 0;
@@ -1640,6 +1643,28 @@ export async function waitForAttachmentCompletion(
         attachmentMatchSince = null;
       }
 
+      const inputOnlySignatureNow = inputNames.slice().sort().join("\0");
+      const inputOnlyNamesSatisfied =
+        expectedInputBasenames.length > 0 && inputOnlySignatureNow === expectedInputSignature;
+      const inputOnlyReady =
+        inputOnlyNamesSatisfied &&
+        value.state === "ready" &&
+        value.uploading === false &&
+        !value.filesAttached &&
+        fileCount === 0;
+      if (inputOnlyReady) {
+        if (inputOnlyReadySince === null || inputOnlySignature !== inputOnlySignatureNow) {
+          inputOnlyReadySince = Date.now();
+          inputOnlySignature = inputOnlySignatureNow;
+        }
+        if (Date.now() - inputOnlyReadySince > 1500) {
+          return;
+        }
+      } else {
+        inputOnlyReadySince = null;
+        inputOnlySignature = "";
+      }
+
       // Fallback: if the file input has the expected names, allow progress once that condition is stable.
       // Some ChatGPT surfaces only render the filename after sending the message.
       const inputMissing = expectedNormalized.filter((expected) => {
@@ -1655,8 +1680,7 @@ export async function waitForAttachmentCompletion(
       // Don't include 'disabled' - a disabled button likely means upload is still in progress.
       const inputStateOk = value.state === "ready" || value.state === "missing";
       const inputSeenNow = inputMissing.length === 0 || fileCountSatisfied;
-      const inputEvidenceOk =
-        Boolean(value.filesAttached) || Boolean(value.uploading) || fileCountSatisfied;
+      const inputEvidenceOk = Boolean(value.filesAttached) || fileCountSatisfied;
       const stableThresholdMs = value.uploading ? 3000 : 1500;
       if (inputSeenNow && inputStateOk && inputEvidenceOk) {
         if (inputMatchSince === null) {
@@ -1782,14 +1806,12 @@ function buildUserTurnAttachmentExpression(options: {
   expectedPromptPrefix: string;
   expectedConversationId: string | null;
 }): string {
-  const conversationSelectorLiteral = JSON.stringify(CONVERSATION_TURN_SELECTOR);
   const minTurnLiteral = options.minTurnIndex === null ? "null" : String(options.minTurnIndex);
   const expectedPromptLiteral = JSON.stringify(options.expectedPromptPrefix);
   const expectedConversationLiteral = options.expectedConversationId
     ? JSON.stringify(options.expectedConversationId)
     : "null";
   return `(() => {
-    const CONVERSATION_SELECTOR = ${conversationSelectorLiteral};
     const MIN_TURN_INDEX = ${minTurnLiteral};
     const EXPECTED_PROMPT_PREFIX = ${expectedPromptLiteral};
     const EXPECTED_CONVERSATION_ID = ${expectedConversationLiteral};
@@ -1802,7 +1824,7 @@ function buildUserTurnAttachmentExpression(options: {
     ) {
       return { ok: false, conversationMismatch: true };
     }
-    const turns = Array.from(document.querySelectorAll(CONVERSATION_SELECTOR));
+    const turns = ${buildConversationTurnListExpression()};
     const userTurns = turns.map((node, index) => ({ node, index })).filter(({ node }) => {
       const attr = (node.getAttribute('data-message-author-role') || node.getAttribute('data-turn') || node.dataset?.turn || '').toLowerCase();
       if (attr === 'user') return true;

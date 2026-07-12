@@ -83,6 +83,47 @@ describe("resolveRunOptionsFromConfig", () => {
     expect(runOptions.model).toBe("gpt-5.1");
   });
 
+  it("threads modelOverrides and sets effectiveModelId from the override apiModel", () => {
+    const { runOptions } = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      engine: "api",
+      model: "gpt-5.5",
+      userConfig: {
+        modelOverrides: {
+          "gpt-5.5": { apiModel: "gateway-model", reasoning: { effort: "xhigh" } },
+        },
+      },
+    });
+    // The override apiModel must become the on-wire model id (run.ts sets requestBody.model = effectiveModelId).
+    expect(runOptions.effectiveModelId).toBe("gateway-model");
+    expect(runOptions.modelOverrides?.["gpt-5.5"]?.apiModel).toBe("gateway-model");
+  });
+
+  it("lets modelOverrides.apiModel win over Gemini alias remapping", () => {
+    const { runOptions } = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      engine: "api",
+      model: "gemini-3-pro",
+      userConfig: {
+        modelOverrides: { "gemini-3-pro": { apiModel: "gateway-model" } },
+      },
+    });
+    expect(runOptions.effectiveModelId).toBe("gateway-model");
+  });
+
+  it("ignores API model overrides in browser mode", () => {
+    const { runOptions } = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      engine: "browser",
+      model: "gpt-5.5",
+      userConfig: {
+        modelOverrides: { "gpt-5.5": { apiModel: "gateway-model" } },
+      },
+    });
+    expect(runOptions.effectiveModelId).toBe("gpt-5.5");
+    expect(runOptions.modelOverrides).toBeUndefined();
+  });
+
   it("appends prompt suffix from config", () => {
     const { runOptions } = resolveRunOptionsFromConfig({
       prompt: "Hi there, this exceeds twenty characters.",
@@ -345,6 +386,70 @@ describe("resolveRunOptionsFromConfig", () => {
     });
     expect(resolvedEngine).toBe("browser");
     expect(runOptions.model).toBe("gpt-5.2");
+  });
+
+  it("keeps GPT-5.6 aliases in explicit browser runs", () => {
+    const family = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      model: "gpt-5.6",
+      engine: "browser",
+    });
+    expect(family.resolvedEngine).toBe("browser");
+    expect(family.runOptions.model).toBe("gpt-5.6");
+
+    const sol = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      model: "gpt-5.6-sol",
+      engine: "browser",
+    });
+    expect(sol.resolvedEngine).toBe("browser");
+    expect(sol.runOptions.model).toBe("gpt-5.6-sol");
+  });
+
+  it("keeps GPT-5.6 aliases in API and multi-model runs", () => {
+    const single = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      model: "gpt-5.6",
+      engine: "api",
+    });
+    expect(single.resolvedEngine).toBe("api");
+    expect(single.runOptions.model).toBe("gpt-5.6");
+
+    const multi = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      models: ["gpt-5.6-sol", "gpt-5.5"],
+      engine: "browser",
+    });
+    expect(multi.resolvedEngine).toBe("api");
+    expect(multi.runOptions.models).toEqual(["gpt-5.6-sol", "gpt-5.5"]);
+  });
+
+  it.each(["gpt-5.6", "gpt-5.6-sol"] as const)("caps %s at the flat-price boundary", (model) => {
+    expect(MODEL_CONFIGS[model]).toMatchObject({
+      provider: "openai",
+      inputLimit: 272_000,
+      pricing: {
+        inputPerToken: 5 / 1_000_000,
+        outputPerToken: 30 / 1_000_000,
+      },
+    });
+  });
+
+  it("preserves unrelated slashless 5.6 model ids in API runs", () => {
+    const { resolvedEngine, runOptions } = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      model: "vendor-5.6-large",
+      engine: "api",
+    });
+    expect(resolvedEngine).toBe("api");
+    expect(runOptions.model).toBe("vendor-5.6-large");
+
+    const officialSibling = resolveRunOptionsFromConfig({
+      prompt: basePrompt,
+      model: "gpt-5.6-luna",
+      engine: "api",
+    });
+    expect(officialSibling.runOptions.model).toBe("gpt-5.6-luna");
   });
 
   it("maps browser engine Pro aliases to gpt-5.5-pro", () => {

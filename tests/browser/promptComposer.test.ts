@@ -4,6 +4,10 @@ import {
   clearPromptComposer,
   submitPrompt,
 } from "../../src/browser/actions/promptComposer.js";
+import {
+  CONVERSATION_TURN_CONTAINER_SELECTOR,
+  CONVERSATION_TURN_SELECTOR,
+} from "../../src/browser/constants.js";
 
 describe("promptComposer", () => {
   test("fails composer clearing when stale text remains", async () => {
@@ -21,7 +25,7 @@ describe("promptComposer", () => {
     );
   });
 
-  test("does not treat cleared composer + stop button as committed without a new turn", async () => {
+  test("does not treat historical assistant content as committed without a new turn", async () => {
     vi.useFakeTimers();
     try {
       const runtime = {
@@ -40,7 +44,7 @@ describe("promptComposer", () => {
                 lastMatched: false,
                 hasNewTurn: false,
                 stopVisible: true,
-                assistantVisible: false,
+                assistantVisible: true,
                 composerCleared: true,
                 inConversation: false,
               },
@@ -55,6 +59,117 @@ describe("promptComposer", () => {
       const assertion = expect(promise).rejects.toThrow(/prompt did not appear/i);
       await vi.advanceTimersByTimeAsync(250);
       await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("does not count nested broad-selector matches as new turns in a reused conversation", async () => {
+    vi.useFakeTimers();
+    try {
+      const topLevelTurns = [{ innerText: "old user" }, { innerText: "old assistant" }];
+      const nestedMatches = [
+        topLevelTurns[0],
+        { innerText: "old user" },
+        topLevelTurns[1],
+        { innerText: "old assistant" },
+      ];
+      const document = {
+        querySelector: () => null,
+        querySelectorAll: (selector: string) => {
+          if (selector === CONVERSATION_TURN_CONTAINER_SELECTOR) return topLevelTurns;
+          if (selector === CONVERSATION_TURN_SELECTOR) return nestedMatches;
+          return [];
+        },
+      };
+      class FakeTextArea {}
+      const runtime = {
+        evaluate: vi.fn(async ({ expression }: { expression: string }) => ({
+          result: {
+            value: Function(
+              "document",
+              "HTMLTextAreaElement",
+              "location",
+              `return ${expression};`,
+            )(document, FakeTextArea, { href: "https://chatgpt.com/c/reused" }),
+          },
+        })),
+      } as unknown as {
+        evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown>;
+      };
+
+      const promise = promptComposer.verifyPromptCommitted(
+        runtime as never,
+        "new prompt",
+        150,
+        undefined,
+        2,
+      );
+      const assertion = expect(promise).rejects.toThrow(/prompt did not appear/i);
+      await vi.advanceTimersByTimeAsync(250);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("commit timeout throws a structured error with probe diagnostics", async () => {
+    vi.useFakeTimers();
+    try {
+      const probe = {
+        baseline: 10,
+        turnsCount: 10,
+        userMatched: false,
+        prefixMatched: false,
+        lastMatched: false,
+        hasNewTurn: false,
+        stopVisible: false,
+        assistantVisible: false,
+        composerCleared: true,
+        inConversation: false,
+        editorValue: "",
+        lastTurn: "previous turn text",
+      };
+      const runtime = {
+        evaluate: vi
+          .fn()
+          // Baseline read (turn count)
+          .mockResolvedValueOnce({ result: { value: 10 } })
+          // Polls + final diagnostic probe
+          .mockResolvedValue({ result: { value: probe } }),
+      } as unknown as {
+        evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown>;
+      };
+
+      const promise = promptComposer.verifyPromptCommitted(runtime as never, "hello", 150);
+      const assertion = promise.then(
+        () => {
+          throw new Error("expected verifyPromptCommitted to reject");
+        },
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      const error = (await assertion) as {
+        name?: string;
+        details?: Record<string, unknown>;
+        message?: string;
+      };
+      expect(error.message).toMatch(/prompt did not appear/i);
+      expect(error.name).toBe("BrowserAutomationError");
+      expect(error.details).toMatchObject({
+        stage: "submit-prompt",
+        code: "prompt-commit-timeout",
+        commitProbe: expect.objectContaining({
+          hasNewTurn: false,
+          composerCleared: true,
+          turnsCount: 10,
+          lastTurnLength: "previous turn text".length,
+        }),
+      });
+      // Free text must not leak into the structured details.
+      const commitProbe = error.details?.commitProbe as Record<string, unknown>;
+      expect(commitProbe).not.toHaveProperty("lastTurn");
+      expect(commitProbe).not.toHaveProperty("editorValue");
     } finally {
       vi.useRealTimers();
     }
@@ -98,7 +213,7 @@ describe("promptComposer", () => {
       const runtime = {
         evaluate: vi.fn(async ({ expression }: { expression: string }) => {
           if (expression.includes("dispatchClickSequence")) {
-            return { result: { value: "disabled" } };
+            return { result: { value: { status: "disabled" } } };
           }
           return { result: { value: true } };
         }),
@@ -109,6 +224,7 @@ describe("promptComposer", () => {
       const promise = promptComposer.attemptSendButton(
         runtime as never,
         (() => undefined) as never,
+        undefined,
         ["oracle-attach-verify.txt"],
       );
       const assertion = expect(promise).rejects.toThrow(/after 45s/i);
@@ -141,8 +257,8 @@ describe("promptComposer", () => {
             result: { value: { editorText: "hello", fallbackValue: "", activeValue: "hello" } },
           };
         }
-        if (expression.includes("dispatchClickSequence(button)")) {
-          return { result: { value: "clicked" } };
+        if (expression.includes("button.scrollIntoView")) {
+          return { result: { value: { status: "clicked" } } };
         }
         return {
           result: {
@@ -177,5 +293,35 @@ describe("promptComposer", () => {
     );
 
     expect(onPromptSubmitted).toHaveBeenCalledTimes(1);
+  });
+
+  test("waits for a delayed trusted click without issuing a second send", async () => {
+    vi.useFakeTimers();
+    try {
+      const evaluate = vi.fn().mockResolvedValue({
+        result: { value: { status: "point", x: 10, y: 20 } },
+      });
+      const input = {
+        dispatchMouseEvent: vi.fn(async ({ type }: { type: string }) => {
+          if (type === "mouseReleased") {
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          }
+        }),
+      };
+
+      const result = promptComposer.attemptSendButton(
+        { evaluate } as never,
+        input as never,
+        undefined,
+        undefined,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await expect(result).resolves.toBe(true);
+      expect(evaluate).toHaveBeenCalledTimes(1);
+      expect(input.dispatchMouseEvent).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
