@@ -38,6 +38,7 @@ export interface BrowserDefaultsOptions {
   browserArchive?: BrowserArchiveMode;
   browserManualLogin?: boolean;
   browserManualLoginProfileDir?: string | null;
+  browserManualLoginCookieSync?: boolean;
 }
 
 type SourceGetter = (key: keyof BrowserDefaultsOptions) => string | undefined;
@@ -57,6 +58,8 @@ export function applyBrowserDefaultsFromConfig(
   const attachRunningRequested =
     options.browserAttachRunning === true ||
     (isUnset("browserAttachRunning") && browser.attachRunning === true);
+  const currentModelRequestedByCli =
+    options.browserModelStrategy === "current" && getSource("browserModelStrategy") === "cli";
 
   const configuredChatgptUrl = browser.chatgptUrl ?? browser.url;
   const cliChatgptSet = options.chatgptUrl !== undefined || options.browserUrl !== undefined;
@@ -129,7 +132,7 @@ export function applyBrowserDefaultsFromConfig(
   if (isUnset("browserCookieWait") && typeof browser.cookieSyncWaitMs === "number") {
     options.browserCookieWait = String(browser.cookieSyncWaitMs);
   }
-  if (isUnset("browserHeadless") && browser.headless !== undefined) {
+  if (!attachRunningRequested && isUnset("browserHeadless") && browser.headless !== undefined) {
     options.browserHeadless = browser.headless;
   }
   if (!attachRunningRequested && isUnset("browserHideWindow") && browser.hideWindow !== undefined) {
@@ -145,7 +148,11 @@ export function applyBrowserDefaultsFromConfig(
   if (isUnset("browserModelStrategy") && browser.modelStrategy !== undefined) {
     options.browserModelStrategy = browser.modelStrategy;
   }
-  if (isUnset("browserThinkingTime") && browser.thinkingTime !== undefined) {
+  if (
+    !currentModelRequestedByCli &&
+    isUnset("browserThinkingTime") &&
+    browser.thinkingTime !== undefined
+  ) {
     options.browserThinkingTime = normalizeThinkingTimeLevel(browser.thinkingTime) ?? undefined;
   }
   if (isUnset("browserResearch") && browser.researchMode !== undefined) {
@@ -167,5 +174,12 @@ export function applyBrowserDefaultsFromConfig(
     browser.manualLoginProfileDir !== undefined
   ) {
     options.browserManualLoginProfileDir = browser.manualLoginProfileDir;
+  }
+  if (
+    !attachRunningRequested &&
+    isUnset("browserManualLoginCookieSync") &&
+    browser.manualLoginCookieSync !== undefined
+  ) {
+    options.browserManualLoginCookieSync = browser.manualLoginCookieSync;
   }
 }

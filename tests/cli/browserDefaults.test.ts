@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { Command, Option } from "commander";
 import {
   applyBrowserDefaultsFromConfig,
   type BrowserDefaultsOptions,
@@ -123,12 +124,105 @@ describe("applyBrowserDefaultsFromConfig", () => {
     expect(options.browserThinkingTime).toBe("light");
   });
 
+  test("does not inherit thinking time when CLI requests the current model", () => {
+    const options: BrowserDefaultsOptions = { browserModelStrategy: "current" };
+    const config: UserConfig = {
+      browser: {
+        thinkingTime: "extended",
+      },
+    };
+
+    const source = (key: keyof BrowserDefaultsOptions) =>
+      key === "browserModelStrategy" ? "cli" : "default";
+    applyBrowserDefaultsFromConfig(options, config, source);
+
+    expect(options.browserThinkingTime).toBeUndefined();
+  });
+
+  test("keeps explicit thinking time when CLI requests the current model", () => {
+    const options: BrowserDefaultsOptions = {
+      browserModelStrategy: "current",
+      browserThinkingTime: "extended",
+    };
+    const config: UserConfig = {
+      browser: {
+        thinkingTime: "heavy",
+      },
+    };
+
+    const source = (key: keyof BrowserDefaultsOptions) =>
+      key === "browserModelStrategy" || key === "browserThinkingTime" ? "cli" : "default";
+    applyBrowserDefaultsFromConfig(options, config, source);
+
+    expect(options.browserThinkingTime).toBe("extended");
+  });
+
+  test("preserves config-defined current strategy with its thinking time", () => {
+    const options: BrowserDefaultsOptions = {};
+    const config: UserConfig = {
+      browser: {
+        modelStrategy: "current",
+        thinkingTime: "extended",
+      },
+    };
+
+    applyBrowserDefaultsFromConfig(options, config, (_key) => "default");
+
+    expect(options.browserModelStrategy).toBe("current");
+    expect(options.browserThinkingTime).toBe("extended");
+  });
+
+  test.each(["select", "ignore"] as const)(
+    "inherits thinking time when CLI requests %s strategy",
+    (strategy) => {
+      const options: BrowserDefaultsOptions = { browserModelStrategy: strategy };
+      const config: UserConfig = { browser: { thinkingTime: "extended" } };
+      const source = (key: keyof BrowserDefaultsOptions) =>
+        key === "browserModelStrategy" ? "cli" : undefined;
+
+      applyBrowserDefaultsFromConfig(options, config, source);
+
+      expect(options.browserThinkingTime).toBe("extended");
+    },
+  );
+
+  test.each([
+    { args: ["--browser-model-strategy", "current"], expectedThinkingTime: undefined },
+    {
+      args: ["--browser-model-strategy", "current", "--browser-thinking-time", "extended"],
+      expectedThinkingTime: "extended",
+    },
+  ])("honors Commander CLI option sources for $args", ({ args, expectedThinkingTime }) => {
+    const program = new Command()
+      .exitOverride()
+      .addOption(
+        new Option("--browser-model-strategy <mode>").choices(["select", "current", "ignore"]),
+      )
+      .addOption(
+        new Option("--browser-thinking-time <level>").choices([
+          "light",
+          "standard",
+          "extended",
+          "heavy",
+        ]),
+      );
+    program.parse(args, { from: "user" });
+    const options = program.opts<BrowserDefaultsOptions>();
+    const config: UserConfig = { browser: { thinkingTime: "heavy" } };
+
+    applyBrowserDefaultsFromConfig(options, config, (key) => program.getOptionValueSource(key));
+
+    expect(program.getOptionValueSource("browserModelStrategy")).toBe("cli");
+    expect(options.browserThinkingTime).toBe(expectedThinkingTime);
+  });
+
   test("applies manual-login defaults from config when CLI flags are untouched", () => {
     const options: BrowserDefaultsOptions = {};
     const config: UserConfig = {
       browser: {
         manualLogin: true,
         manualLoginProfileDir: "/tmp/oracle-profile",
+        manualLoginCookieSync: true,
       },
     };
 
@@ -136,6 +230,7 @@ describe("applyBrowserDefaultsFromConfig", () => {
 
     expect(options.browserManualLogin).toBe(true);
     expect(options.browserManualLoginProfileDir).toBe("/tmp/oracle-profile");
+    expect(options.browserManualLoginCookieSync).toBe(true);
   });
 
   test("applies attach-running defaults from config when CLI flags are untouched", () => {
@@ -160,6 +255,8 @@ describe("applyBrowserDefaultsFromConfig", () => {
         attachRunning: false,
         debugPort: 9222,
         timeoutMs: 120_000,
+        headless: true,
+        manualLoginCookieSync: true,
         hideWindow: true,
         keepBrowser: true,
         manualLogin: true,
@@ -176,12 +273,31 @@ describe("applyBrowserDefaultsFromConfig", () => {
     expect(options.browserChromeProfile).toBeUndefined();
     expect(options.browserCookiePath).toBeUndefined();
     expect(options.browserPort).toBeUndefined();
+    expect(options.browserHeadless).toBeUndefined();
+    expect(options.browserManualLoginCookieSync).toBeUndefined();
     expect(options.browserHideWindow).toBeUndefined();
     expect(options.browserKeepBrowser).toBeUndefined();
     expect(options.browserManualLogin).toBeUndefined();
     expect(options.browserManualLoginProfileDir).toBeUndefined();
     expect(options.browserTimeout).toBe("120000");
     expect(options.browserThinkingTime).toBe("extended");
+  });
+
+  test("saved attach-running also skips a saved headless preference", () => {
+    const options: BrowserDefaultsOptions = {};
+    const config: UserConfig = {
+      browser: {
+        attachRunning: true,
+        headless: true,
+        hideWindow: true,
+      },
+    };
+
+    applyBrowserDefaultsFromConfig(options, config, (_key) => "default");
+
+    expect(options.browserAttachRunning).toBe(true);
+    expect(options.browserHeadless).toBeUndefined();
+    expect(options.browserHideWindow).toBeUndefined();
   });
 
   test("does not override manual-login when CLI enabled it", () => {

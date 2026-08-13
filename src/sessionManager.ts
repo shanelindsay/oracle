@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { createWriteStream, mkdirSync } from "node:fs";
 import type { WriteStream } from "node:fs";
+import { randomUUID } from "node:crypto";
 import net from "node:net";
 import type {
   BrowserArchiveMode,
@@ -18,6 +19,8 @@ import type {
   ModelName,
   ModelOverridesConfig,
   PartialMode,
+  ReasoningEffort,
+  ReasoningMode,
   ThinkingTimeLevel,
 } from "./oracle.js";
 import { DEFAULT_MODEL } from "./oracle/config.js";
@@ -212,6 +215,8 @@ export interface StoredRunOptions {
   maxFileSizeBytes?: number;
   model?: string;
   models?: ModelName[];
+  reasoningEffort?: ReasoningEffort;
+  reasoningMode?: ReasoningMode;
   /** Responses API chaining (maps to `previous_response_id`). */
   previousResponseId?: string;
   /** Optional parent session slug when using `--followup <sessionId>`. */
@@ -295,6 +300,7 @@ export interface SessionLifecycleMetadata {
   execution: "foreground" | "background";
   attached: boolean;
   detached: boolean;
+  workerPid?: number;
   reattachCommand: string;
 }
 
@@ -353,13 +359,90 @@ const DEFAULT_SLUG = "session";
 const MAX_SLUG_WORDS = 5;
 const MIN_CUSTOM_SLUG_WORDS = 3;
 const MAX_SLUG_WORD_LENGTH = 10;
+// Session artifacts (prompt, attached file contents, model responses) are sensitive.
+// Keep them owner-only, matching the meta.json / bridge-config posture (0o600/0o700).
+const SESSION_DIR_MODE = 0o700;
+const SESSION_FILE_MODE = 0o600;
+const sessionStorageHardening = new Map<string, Promise<void>>();
 
 async function ensureDir(dirPath: string): Promise<void> {
-  await fs.mkdir(dirPath, { recursive: true });
+  await fs.mkdir(dirPath, { recursive: true, mode: SESSION_DIR_MODE });
+}
+
+function isMissingPathError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+async function chmodIfPresent(targetPath: string, mode: number): Promise<boolean> {
+  try {
+    await fs.chmod(targetPath, mode);
+    return true;
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function hardenSessionStorageEntry(targetPath: string): Promise<void> {
+  let stats;
+  try {
+    stats = await fs.lstat(targetPath);
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return;
+    }
+    throw error;
+  }
+
+  if (stats.isSymbolicLink()) {
+    return;
+  }
+  if (stats.isDirectory()) {
+    if (!(await chmodIfPresent(targetPath, SESSION_DIR_MODE))) {
+      return;
+    }
+    let entries: string[];
+    try {
+      entries = await fs.readdir(targetPath);
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries) {
+      await hardenSessionStorageEntry(path.join(targetPath, entry));
+    }
+    return;
+  }
+  if (stats.isFile()) {
+    await chmodIfPresent(targetPath, SESSION_FILE_MODE);
+  }
 }
 
 export async function ensureSessionStorage(): Promise<void> {
-  await ensureDir(getSessionsDir());
+  const sessionsDir = getSessionsDir();
+  await ensureDir(sessionsDir);
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const stats = await fs.lstat(sessionsDir);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    return;
+  }
+  const identity = `${sessionsDir}:${stats.dev}:${stats.ino}`;
+  let hardening = sessionStorageHardening.get(identity);
+  if (!hardening) {
+    hardening = hardenSessionStorageEntry(sessionsDir).catch((error) => {
+      sessionStorageHardening.delete(identity);
+      throw error;
+    });
+    sessionStorageHardening.set(identity, hardening);
+  }
+  await hardening;
 }
 
 function slugify(text: string | undefined, maxWords = MAX_SLUG_WORDS): string {
@@ -397,6 +480,23 @@ function sessionDir(id: string): string {
 
 function metaPath(id: string): string {
   return path.join(sessionDir(id), METADATA_FILENAME);
+}
+
+async function writeSessionMetadataFile(
+  sessionId: string,
+  metadata: SessionMetadata,
+): Promise<void> {
+  const targetPath = metaPath(sessionId);
+  const temporaryPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporaryPath, JSON.stringify(metadata, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await fs.rename(temporaryPath, targetPath);
+  } finally {
+    await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+  }
 }
 
 function requestPath(id: string): string {
@@ -444,7 +544,7 @@ async function reserveUniqueSessionDir(baseSlug: string): Promise<string> {
   for (;;) {
     const dir = sessionDir(candidate);
     try {
-      await fs.mkdir(dir, { recursive: false });
+      await fs.mkdir(dir, { recursive: false, mode: SESSION_DIR_MODE });
       return candidate;
     } catch (error) {
       if (!isFileExistsError(error)) {
@@ -511,7 +611,10 @@ export async function updateModelRunMetadata(
     ...updates,
     model,
   });
-  await fs.writeFile(modelJsonPath(sessionId, model), JSON.stringify(next, null, 2), "utf8");
+  await fs.writeFile(modelJsonPath(sessionId, model), JSON.stringify(next, null, 2), {
+    encoding: "utf8",
+    mode: SESSION_FILE_MODE,
+  });
   return next;
 }
 
@@ -561,6 +664,8 @@ export async function initializeSession(
       maxFileSizeBytes: options.maxFileSizeBytes,
       model: options.model,
       models: modelList,
+      reasoningEffort: options.reasoningEffort,
+      reasoningMode: options.reasoningMode,
       previousResponseId: options.previousResponseId,
       followupSessionId: options.followupSessionId,
       followupModel: options.followupModel,
@@ -603,7 +708,7 @@ export async function initializeSession(
     },
   };
   await ensureDir(modelsDir(sessionId));
-  await fs.writeFile(metaPath(sessionId), JSON.stringify(metadata, null, 2), "utf8");
+  await writeSessionMetadataFile(sessionId, metadata);
   await Promise.all(
     (modelList.length > 0 ? modelList : [metadata.model ?? DEFAULT_MODEL]).map(
       async (modelName) => {
@@ -614,12 +719,15 @@ export async function initializeSession(
           status: "pending",
           log: { path: path.relative(sessionDir(sessionId), logFilePath) },
         };
-        await fs.writeFile(jsonPath, JSON.stringify(modelRecord, null, 2), "utf8");
-        await fs.writeFile(logFilePath, "", "utf8");
+        await fs.writeFile(jsonPath, JSON.stringify(modelRecord, null, 2), {
+          encoding: "utf8",
+          mode: SESSION_FILE_MODE,
+        });
+        await fs.writeFile(logFilePath, "", { encoding: "utf8", mode: SESSION_FILE_MODE });
       },
     ),
   );
-  await fs.writeFile(logPath(sessionId), "", "utf8");
+  await fs.writeFile(logPath(sessionId), "", { encoding: "utf8", mode: SESSION_FILE_MODE });
   return metadata;
 }
 
@@ -644,7 +752,7 @@ export async function updateSessionMetadata(
     (await readLegacySessionMetadata(sessionId, { reconcile: false, persist: false })) ??
     ({ id: sessionId } as SessionMetadata);
   const next = { ...existing, ...updates };
-  await fs.writeFile(metaPath(sessionId), JSON.stringify(next, null, 2), "utf8");
+  await writeSessionMetadataFile(sessionId, next);
   return next;
 }
 
@@ -695,8 +803,26 @@ async function reconcileSessionMetadata(
   meta: SessionMetadata,
   { persist }: { persist: boolean },
 ): Promise<SessionMetadata> {
-  const runtimeChecked = await markDeadBrowser(meta, { persist });
-  return await markZombie(runtimeChecked, { persist });
+  let current = meta;
+  const workerPid = current.lifecycle?.workerPid;
+  if (workerPid) {
+    if (isProcessAlive(workerPid)) {
+      return current;
+    }
+    current = (await readRawSessionMetadata(current.id)) ?? current;
+    if (current.status !== "running") {
+      return current;
+    }
+    if (current.lifecycle?.workerPid && isProcessAlive(current.lifecycle.workerPid)) {
+      return current;
+    }
+  }
+  const runtimeChecked = await markDeadBrowser(current);
+  const reconciled = await markZombie(runtimeChecked);
+  if (persist && reconciled !== current) {
+    await writeSessionMetadataFile(current.id, reconciled);
+  }
+  return reconciled;
 }
 
 function isSessionMetadataRecord(value: unknown): value is SessionMetadata {
@@ -716,9 +842,9 @@ async function attachModelRuns(meta: SessionMetadata, sessionId: string): Promis
 export function createSessionLogWriter(sessionId: string, model?: string): SessionLogWriter {
   const targetPath = model ? modelLogPath(sessionId, model) : logPath(sessionId);
   if (model) {
-    mkdirSync(modelsDir(sessionId), { recursive: true });
+    mkdirSync(modelsDir(sessionId), { recursive: true, mode: SESSION_DIR_MODE });
   }
-  const stream = createWriteStream(targetPath, { flags: "a" });
+  const stream = createWriteStream(targetPath, { flags: "a", mode: SESSION_FILE_MODE });
   const logLine = (line = ""): void => {
     stream.write(`${line}\n`);
   };
@@ -905,10 +1031,7 @@ export async function getSessionPaths(sessionId: string): Promise<{
   return { dir, metadata, log, request };
 }
 
-async function markZombie(
-  meta: SessionMetadata,
-  { persist }: { persist: boolean },
-): Promise<SessionMetadata> {
+async function markZombie(meta: SessionMetadata): Promise<SessionMetadata> {
   if (!(await isZombie(meta))) {
     return meta;
   }
@@ -935,16 +1058,10 @@ async function markZombie(
     errorMessage: `Session marked as zombie (> ${formatElapsed(maxAgeMs)} stale)`,
     completedAt: new Date().toISOString(),
   };
-  if (persist) {
-    await fs.writeFile(metaPath(meta.id), JSON.stringify(updated, null, 2), "utf8");
-  }
   return updated;
 }
 
-async function markDeadBrowser(
-  meta: SessionMetadata,
-  { persist }: { persist: boolean },
-): Promise<SessionMetadata> {
+async function markDeadBrowser(meta: SessionMetadata): Promise<SessionMetadata> {
   if (meta.status !== "running" || meta.mode !== "browser") {
     return meta;
   }
@@ -977,9 +1094,6 @@ async function markDeadBrowser(
     completedAt: new Date().toISOString(),
     response,
   };
-  if (persist) {
-    await fs.writeFile(metaPath(meta.id), JSON.stringify(updated, null, 2), "utf8");
-  }
   return updated;
 }
 
